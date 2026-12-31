@@ -1,6 +1,24 @@
-//! Dense linear algebra, matrix sandwiches, symmetric Jacobi eigendecomposition, and distribution helpers.
+//! Dense linear algebra, pivoted Householder QR, matrix sandwiches, symmetric Jacobi
+//! eigendecomposition, and distribution helpers.
 
 use crate::error::{ConleyError, Result};
+
+/// Result of column-pivoted Householder QR least-squares solve.
+#[derive(Debug, Clone)]
+pub struct QrSolution {
+    /// Full-length coefficient vector (`k`), with `0.0` for dropped collinear columns.
+    pub beta: Vec<f64>,
+    /// Embedded `k x k` bread matrix `(X_active^T X_active)^{-1}` (zeros in dropped rows/cols).
+    pub bread: Vec<f64>,
+    /// Diagonal hat-matrix leverages `h_ii = x_i^T bread x_i` (length `n`).
+    pub leverage: Vec<f64>,
+    /// Numerical column rank `r <= k`.
+    pub rank: usize,
+    /// Original 0-based column indices kept in the active basis (sorted ascending).
+    pub active_cols: Vec<usize>,
+    /// Original 0-based column indices dropped due to exact or numerical collinearity (sorted ascending).
+    pub dropped_cols: Vec<usize>,
+}
 
 /// Compute `X^T X` for row-major `x` of shape `n x k`.
 pub fn xt_x(x: &[f64], n: usize, k: usize) -> Vec<f64> {
@@ -55,6 +73,227 @@ pub fn mat_mul(a: &[f64], b: &[f64], m: usize, k: usize, n: usize) -> Vec<f64> {
     out
 }
 
+/// Solve ordinary least squares `min ||X beta - y||_2` via column-pivoted Householder QR.
+///
+/// Automatically identifies numerically collinear columns (relative pivot threshold `tol`,
+/// typically `1e-11`), sets their coefficients and bread entries to `0.0`, and computes
+/// exact diagonal hat-matrix leverages `h_ii = x_i^T (X_act^T X_act)^{-1} x_i`.
+pub fn qr_solve_pivoted(x: &[f64], y: &[f64], n: usize, k: usize, tol: f64) -> Result<QrSolution> {
+    if n == 0 || k == 0 {
+        return Err(ConleyError::InvalidParameter(
+            "empty matrix in qr_solve_pivoted".into(),
+        ));
+    }
+    if x.len() != n * k || y.len() != n {
+        return Err(ConleyError::DimensionMismatch(
+            "qr_solve_pivoted dimension mismatch".into(),
+        ));
+    }
+
+    // Store column-major copy of X for cache-friendly Householder reflections
+    let mut a_cols = vec![0.0_f64; k * n];
+    for i in 0..n {
+        let row = &x[i * k..(i + 1) * k];
+        for j in 0..k {
+            a_cols[j * n + i] = row[j];
+        }
+    }
+    let mut qty = y.to_vec();
+    let mut perm: Vec<usize> = (0..k).collect();
+    let mut col_norms_sq = vec![0.0_f64; k];
+    for j in 0..k {
+        let col = &a_cols[j * n..(j + 1) * n];
+        col_norms_sq[j] = col.iter().map(|&v| v * v).sum();
+    }
+
+    let max_r = n.min(k);
+    let mut r_diag = vec![0.0_f64; max_r];
+    let mut max_pivot = 0.0_f64;
+    let mut rank = 0usize;
+
+    for step in 0..max_r {
+        // Select column with largest remaining Euclidean norm
+        let mut piv_col = step;
+        let mut best_sq = col_norms_sq[step];
+        for (j, &sq) in col_norms_sq.iter().enumerate().take(k).skip(step + 1) {
+            if sq > best_sq {
+                best_sq = sq;
+                piv_col = j;
+            }
+        }
+        // Recompute exact remaining norm to prevent cancellation drift
+        let recomputed_sq: f64 = a_cols[piv_col * n + step..(piv_col + 1) * n]
+            .iter()
+            .map(|&v| v * v)
+            .sum();
+        let norm = recomputed_sq.sqrt();
+        if !norm.is_finite() {
+            return Err(ConleyError::NonFiniteInput(
+                "non-finite norm during pivoted QR".into(),
+            ));
+        }
+        if step == 0 {
+            max_pivot = norm;
+            if max_pivot <= 1e-14 {
+                return Err(ConleyError::SingularMatrix(
+                    "all regressor columns are identically zero".into(),
+                ));
+            }
+        }
+        if norm <= tol * max_pivot.max(1.0) {
+            break;
+        }
+
+        if piv_col != step {
+            perm.swap(step, piv_col);
+            col_norms_sq.swap(step, piv_col);
+            for i in 0..n {
+                a_cols.swap(step * n + i, piv_col * n + i);
+            }
+        }
+
+        // Construct Householder vector v on a_cols[step][step..n]
+        let x0 = a_cols[step * n + step];
+        let alpha = if x0 >= 0.0 { -norm } else { norm };
+        let v0 = x0 - alpha;
+        a_cols[step * n + step] = v0;
+        let mut v_norm_sq = v0 * v0;
+        for i in (step + 1)..n {
+            let vi = a_cols[step * n + i];
+            v_norm_sq += vi * vi;
+        }
+        let tau = if v_norm_sq > 0.0 {
+            2.0 / v_norm_sq
+        } else {
+            0.0
+        };
+
+        // Reflect remaining columns j = step+1..k
+        for j in (step + 1)..k {
+            let mut dot = 0.0_f64;
+            for i in step..n {
+                dot += a_cols[step * n + i] * a_cols[j * n + i];
+            }
+            let scale = tau * dot;
+            for i in step..n {
+                let vi = a_cols[step * n + i];
+                a_cols[j * n + i] -= scale * vi;
+            }
+            let r_val = a_cols[j * n + step];
+            let rem = col_norms_sq[j] - r_val * r_val;
+            if rem <= 1e-6 * col_norms_sq[j] {
+                col_norms_sq[j] = a_cols[j * n + (step + 1)..(j + 1) * n]
+                    .iter()
+                    .map(|&v| v * v)
+                    .sum();
+            } else {
+                col_norms_sq[j] = rem.max(0.0);
+            }
+        }
+
+        // Reflect right-hand side y
+        let mut dot_y = 0.0_f64;
+        for i in step..n {
+            dot_y += a_cols[step * n + i] * qty[i];
+        }
+        let scale_y = tau * dot_y;
+        for i in step..n {
+            qty[i] -= scale_y * a_cols[step * n + i];
+        }
+
+        r_diag[step] = alpha;
+        rank = step + 1;
+    }
+
+    if rank == 0 {
+        return Err(ConleyError::SingularMatrix(
+            "design matrix has numerical rank 0".into(),
+        ));
+    }
+
+    // Back-substitute R[0..rank, 0..rank] * beta_perm = qty[0..rank]
+    let mut beta_perm = vec![0.0_f64; rank];
+    for step in (0..rank).rev() {
+        let mut s = qty[step];
+        for j in (step + 1)..rank {
+            s -= a_cols[j * n + step] * beta_perm[j];
+        }
+        beta_perm[step] = s / r_diag[step];
+    }
+
+    // Invert upper triangular R[0..rank, 0..rank] to get R^{-1}, then bread_act = R^{-1} R^{-T}
+    let mut r_inv = vec![0.0_f64; rank * rank];
+    for i in (0..rank).rev() {
+        let inv_d = 1.0 / r_diag[i];
+        r_inv[i * rank + i] = inv_d;
+        for j in (i + 1)..rank {
+            let mut s = 0.0_f64;
+            for l in (i + 1)..=j {
+                s += a_cols[l * n + i] * r_inv[l * rank + j];
+            }
+            r_inv[i * rank + j] = -s * inv_d;
+        }
+    }
+
+    let mut bread_perm = vec![0.0_f64; rank * rank];
+    for i in 0..rank {
+        for j in i..rank {
+            let mut s = 0.0_f64;
+            for l in j..rank {
+                s += r_inv[i * rank + l] * r_inv[j * rank + l];
+            }
+            bread_perm[i * rank + j] = s;
+            bread_perm[j * rank + i] = s;
+        }
+    }
+
+    // Map back to original column order
+    let mut beta = vec![0.0_f64; k];
+    for p in 0..rank {
+        beta[perm[p]] = beta_perm[p];
+    }
+    let mut bread = vec![0.0_f64; k * k];
+    for a in 0..rank {
+        let oa = perm[a];
+        for b in 0..rank {
+            let ob = perm[b];
+            bread[oa * k + ob] = bread_perm[a * rank + b];
+        }
+    }
+
+    // Compute exact hat-matrix diagonal leverages h_ii = x_i^T bread x_i
+    let mut leverage = vec![0.0_f64; n];
+    for i in 0..n {
+        let row = &x[i * k..(i + 1) * k];
+        let mut hii = 0.0_f64;
+        for a in 0..rank {
+            let oa = perm[a];
+            let xa = row[oa];
+            let mut acc = 0.0_f64;
+            for b in 0..rank {
+                let ob = perm[b];
+                acc += bread_perm[a * rank + b] * row[ob];
+            }
+            hii += xa * acc;
+        }
+        leverage[i] = hii.clamp(0.0, 1.0);
+    }
+
+    let mut active_cols: Vec<usize> = perm[..rank].to_vec();
+    active_cols.sort_unstable();
+    let mut dropped_cols: Vec<usize> = perm[rank..].to_vec();
+    dropped_cols.sort_unstable();
+
+    Ok(QrSolution {
+        beta,
+        bread,
+        leverage,
+        rank,
+        active_cols,
+        dropped_cols,
+    })
+}
+
 /// Solve `A x = b` via Gaussian elimination with partial pivoting (`A` is `n x n`).
 pub fn solve_linear(a: &[f64], b: &[f64], n: usize) -> Result<Vec<f64>> {
     if n == 0 {
@@ -67,11 +306,19 @@ pub fn solve_linear(a: &[f64], b: &[f64], n: usize) -> Result<Vec<f64>> {
             "solve_linear matrix/rhs dimensions do not match".into(),
         ));
     }
+    let mut mat_scale = 0.0_f64;
     let mut m = vec![0.0_f64; n * (n + 1)];
     for i in 0..n {
-        m[i * (n + 1)..i * (n + 1) + n].copy_from_slice(&a[i * n..(i + 1) * n]);
+        for j in 0..n {
+            let v = a[i * n + j];
+            if v.abs() > mat_scale {
+                mat_scale = v.abs();
+            }
+            m[i * (n + 1) + j] = v;
+        }
         m[i * (n + 1) + n] = b[i];
     }
+    let piv_tol = 1e-12 * mat_scale.max(1.0);
 
     for col in 0..n {
         let mut piv = col;
@@ -83,7 +330,7 @@ pub fn solve_linear(a: &[f64], b: &[f64], n: usize) -> Result<Vec<f64>> {
                 piv = row;
             }
         }
-        if !max_val.is_finite() || max_val < 1e-14 {
+        if !max_val.is_finite() || max_val < piv_tol {
             return Err(ConleyError::SingularMatrix(format!(
                 "singular linear system at pivot column {col}"
             )));
@@ -134,11 +381,19 @@ pub fn invert_matrix(a: &[f64], n: usize) -> Result<Vec<f64>> {
         ));
     }
     let w = 2 * n;
+    let mut mat_scale = 0.0_f64;
     let mut aug = vec![0.0_f64; n * w];
     for i in 0..n {
-        aug[i * w..i * w + n].copy_from_slice(&a[i * n..(i + 1) * n]);
+        for j in 0..n {
+            let v = a[i * n + j];
+            if v.abs() > mat_scale {
+                mat_scale = v.abs();
+            }
+            aug[i * w + j] = v;
+        }
         aug[i * w + n + i] = 1.0;
     }
+    let piv_tol = 1e-12 * mat_scale.max(1.0);
 
     for col in 0..n {
         let mut piv = col;
@@ -150,7 +405,7 @@ pub fn invert_matrix(a: &[f64], n: usize) -> Result<Vec<f64>> {
                 piv = row;
             }
         }
-        if !max_val.is_finite() || max_val < 1e-14 {
+        if !max_val.is_finite() || max_val < piv_tol {
             return Err(ConleyError::SingularMatrix(format!(
                 "singular matrix at column {col}"
             )));
@@ -310,14 +565,39 @@ pub fn jacobi_eigh(a: &[f64], n: usize) -> Result<(Vec<f64>, Vec<f64>)> {
     Ok((evals, sorted_vecs))
 }
 
+/// Compute symmetric Moore-Penrose inverse square root `A^{+1/2}` (eigenvalues `<= floor` mapped to `0`).
+pub fn sym_inv_sqrt(a: &[f64], n: usize, floor: f64) -> Result<Vec<f64>> {
+    let (evals, vecs) = jacobi_eigh(a, n)?;
+    let mut out = vec![0.0_f64; n * n];
+    for col in 0..n {
+        if evals[col] <= floor {
+            continue;
+        }
+        let inv_sq = 1.0 / evals[col].sqrt();
+        for i in 0..n {
+            let vi = vecs[i * n + col] * inv_sq;
+            for j in i..n {
+                out[i * n + j] += vi * vecs[j * n + col];
+            }
+        }
+    }
+    for i in 0..n {
+        for j in 0..i {
+            out[i * n + j] = out[j * n + i];
+        }
+    }
+    Ok(out)
+}
+
 /// Clip negative eigenvalues of a symmetric `k x k` covariance matrix to `0.0` (`fixest::vcov_fix`).
 ///
-/// Returns `(fixed_matrix, was_modified)`.
-pub fn clip_psd(mat: &[f64], k: usize) -> Result<(Vec<f64>, bool)> {
+/// Returns `(fixed_matrix, was_modified, min_eigenvalue)`.
+pub fn clip_psd_with_min(mat: &[f64], k: usize) -> Result<(Vec<f64>, bool, f64)> {
     let (evals, vecs) = jacobi_eigh(mat, k)?;
+    let min_ev = evals.last().copied().unwrap_or(0.0);
     let has_neg = evals.iter().any(|&v| v < -1e-15);
     if !has_neg {
-        return Ok((mat.to_vec(), false));
+        return Ok((mat.to_vec(), false, min_ev));
     }
     let mut out = vec![0.0_f64; k * k];
     for col in 0..k {
@@ -338,7 +618,15 @@ pub fn clip_psd(mat: &[f64], k: usize) -> Result<(Vec<f64>, bool)> {
             out[i * k + j] = out[j * k + i];
         }
     }
-    Ok((out, true))
+    Ok((out, true, min_ev))
+}
+
+/// Clip negative eigenvalues of a symmetric `k x k` covariance matrix to `0.0` (`fixest::vcov_fix`).
+///
+/// Returns `(fixed_matrix, was_modified)`.
+pub fn clip_psd(mat: &[f64], k: usize) -> Result<(Vec<f64>, bool)> {
+    let (out, fixed, _) = clip_psd_with_min(mat, k)?;
+    Ok((out, fixed))
 }
 
 /// Error function `erf(x)` via Abramowitz & Stegun 7.1.26 (max error `< 1.5e-7`, plus Taylor near 0).
@@ -419,9 +707,7 @@ pub fn normal_ppf(p: f64) -> f64 {
     }
 }
 
-/// Student's t critical value `t_{1 - alpha/2, df}` via Cornish-Fisher / Wallace-Peizer expansion + normal tail.
-///
-/// Accurate to `< 1e-4` for all `df >= 1` and exact as `df -> inf`.
+/// Student's t critical value `t_{1 - alpha/2, df}` via regularized incomplete beta bisection.
 pub fn student_t_ppf(p: f64, df: f64) -> f64 {
     if df > 1e6 {
         return normal_ppf(p);
@@ -430,7 +716,6 @@ pub fn student_t_ppf(p: f64, df: f64) -> f64 {
     if df <= 1.0 {
         return (std::f64::consts::PI * (p - 0.5)).tan();
     }
-    // 5-term Cornish-Fisher asymptotic expansion in 1/df refined by numeric bisection on regularised beta CDF
     let target = if p >= 0.5 { p } else { 1.0 - p };
     let mut lo = 0.0_f64;
     let mut hi = z.abs().max(1.0) * (1.0 + 15.0 / df) + 20.0;
@@ -475,6 +760,62 @@ pub fn student_t_cdf(t: f64, df: f64) -> f64 {
         1.0 - 0.5 * p_two
     } else {
         0.5 * p_two
+    }
+}
+
+/// Upper-tail chi-square p-value `P(Chi2_df >= x)` via regularized upper incomplete gamma `Q(df/2, x/2)`.
+pub fn chi2_upper_p(x: f64, df: f64) -> f64 {
+    if !x.is_finite() || !df.is_finite() || df <= 0.0 {
+        return f64::NAN;
+    }
+    if x <= 0.0 {
+        return 1.0;
+    }
+    let a = 0.5 * df;
+    let z = 0.5 * x;
+    if z < a + 1.0 {
+        // Series representation for P(a, z) -> Q = 1 - P
+        let mut ap = a;
+        let mut term = 1.0 / a;
+        let mut sum = term;
+        for _ in 0..300 {
+            ap += 1.0;
+            term *= z / ap;
+            sum += term;
+            if term.abs() <= sum.abs() * 1e-14 {
+                break;
+            }
+        }
+        let p = sum * (-z + a * z.ln() - lgamma(a)).exp();
+        (1.0 - p).clamp(0.0, 1.0)
+    } else {
+        // Lentz continued fraction for Q(a, z)
+        const TINY: f64 = 1e-30;
+        let mut b = z + 1.0 - a;
+        let mut c = 1.0 / TINY;
+        let mut d = 1.0 / b;
+        let mut h = d;
+        for i in 1..=300 {
+            let fi = i as f64;
+            let an = -fi * (fi - a);
+            b += 2.0;
+            d = an * d + b;
+            if d.abs() < TINY {
+                d = TINY;
+            }
+            c = b + an / c;
+            if c.abs() < TINY {
+                c = TINY;
+            }
+            d = 1.0 / d;
+            let del = d * c;
+            h *= del;
+            if (del - 1.0).abs() < 1e-14 {
+                break;
+            }
+        }
+        let q = (-z + a * z.ln() - lgamma(a)).exp() * h;
+        q.clamp(0.0, 1.0)
     }
 }
 

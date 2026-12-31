@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #define HDR_SIZE 64
 #define PI_VAL 3.14159265358979323846
@@ -23,6 +24,18 @@ static void *xcalloc(size_t count, size_t size) {
     void *p = calloc(count ? count : 1, size ? size : 1);
     if (!p) die("out of memory");
     return p;
+}
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+
+static int cmp_double(const void *a, const void *b) {
+    double da = *(const double *)a;
+    double db = *(const double *)b;
+    return (da > db) - (da < db);
 }
 
 static void invert_matrix(const double *a, double *inv, uint64_t k) {
@@ -109,51 +122,30 @@ static void sort_idx_by_lat(const double *lat_rad, uint32_t *idx, uint32_t *tmp,
     }
 }
 
-int main(int argc, char **argv) {
-    if (argc != 2) {
-        fprintf(stderr, "Usage: %s <input.bin>\n", argv[0]);
-        return 1;
-    }
-    struct stat st;
-    if (stat(argv[1], &st) != 0) die("stat failed");
-    uint64_t file_size = (uint64_t)st.st_size;
-    if (file_size < HDR_SIZE) die("file too small");
+typedef struct {
+    double r2;
+    uint64_t n_pairs;
+    double *beta;
+    double *v_hc1;
+    double *v_conley;
+} KernelOut;
 
-    FILE *fp = fopen(argv[1], "rb");
-    if (!fp) die("fopen failed");
-    uint8_t *raw = (uint8_t *)xmalloc(file_size);
-    if (fread(raw, 1, file_size, fp) != file_size) die("fread failed");
-    fclose(fp);
-
-    if (memcmp(raw, "CONLEY01", 8) != 0) die("invalid magic");
-    uint64_t n, k, kernel_id, time_lags, flags;
-    double cutoff_km, radius_km;
-    memcpy(&n, raw + 8, 8);
-    memcpy(&k, raw + 16, 8);
-    memcpy(&kernel_id, raw + 24, 8);
-    memcpy(&time_lags, raw + 32, 8);
-    memcpy(&cutoff_km, raw + 40, 8);
-    memcpy(&radius_km, raw + 48, 8);
-    memcpy(&flags, raw + 56, 8);
-
-    if (n == 0 || k == 0 || kernel_id > 2 || !isfinite(cutoff_km) || cutoff_km <= 0.0 || !isfinite(radius_km) || radius_km <= 0.0) {
-        die("invalid header");
-    }
-    int has_time = (flags & 2ULL) != 0;
-    uint64_t expected = HDR_SIZE + (n * k + 3 * n) * sizeof(double) + (has_time ? n * sizeof(int64_t) : 0);
-    if (file_size != expected) die("size mismatch");
-
-    const double *x = (const double *)(raw + HDR_SIZE);
-    const double *y = x + n * k;
-    const double *lat_deg = y + n;
-    const double *lon_deg = lat_deg + n;
-    const int64_t *time_arr = has_time ? (const int64_t *)(lon_deg + n) : NULL;
-
-    for (uint64_t i = 0; i < n * k; i++) if (!isfinite(x[i])) die("non-finite X");
-    for (uint64_t i = 0; i < n; i++) {
-        if (!isfinite(y[i]) || !isfinite(lat_deg[i]) || !isfinite(lon_deg[i])) die("non-finite y/coords");
-    }
-
+static void run_conley_kernel(
+    const double *x,
+    const double *y,
+    const double *lat_deg,
+    const double *lon_deg,
+    const int64_t *time_arr,
+    uint64_t n,
+    uint64_t k,
+    uint64_t kernel_id,
+    uint64_t time_lags,
+    double cutoff_km,
+    double radius_km,
+    uint64_t flags,
+    int has_time,
+    KernelOut *out
+) {
     double *xtx = (double *)xcalloc(k * k, sizeof(double));
     double *xty = (double *)xcalloc(k, sizeof(double));
     double y_sum = 0.0;
@@ -175,9 +167,9 @@ int main(int argc, char **argv) {
 
     double *bread = (double *)xmalloc(k * k * sizeof(double));
     invert_matrix(xtx, bread, k);
-    double *beta = (double *)xcalloc(k, sizeof(double));
+    memset(out->beta, 0, k * sizeof(double));
     for (uint64_t a = 0; a < k; a++) {
-        for (uint64_t b = 0; b < k; b++) beta[a] += bread[a * k + b] * xty[b];
+        for (uint64_t b = 0; b < k; b++) out->beta[a] += bread[a * k + b] * xty[b];
     }
 
     double y_mean = y_sum / (double)n;
@@ -193,7 +185,7 @@ int main(int argc, char **argv) {
     for (uint64_t i = 0; i < n; i++) {
         const double *xi = x + i * k;
         double yhat = 0.0;
-        for (uint64_t a = 0; a < k; a++) yhat += xi[a] * beta[a];
+        for (uint64_t a = 0; a < k; a++) yhat += xi[a] * out->beta[a];
         double u = y[i] - yhat;
         sse += u * u;
         double dy = y[i] - y_mean;
@@ -238,12 +230,15 @@ int main(int argc, char **argv) {
     }
 
     double *meat_conley = (double *)xcalloc(k * k, sizeof(double));
+    double *ws_acc = (double *)xmalloc(k * sizeof(double));
     double dlat_max = cutoff_km / radius_km + 1e-12;
     double ratio = cutoff_km / (2.0 * radius_km);
     if (ratio > 0.5 * PI_VAL) ratio = 0.5 * PI_VAL;
     double u_max = sin(ratio);
     double c2_max = 4.0 * u_max * u_max + 1e-12;
     double inv_time_denom = 1.0 / (double)(time_lags + 1);
+    double inv_cutoff = 1.0 / cutoff_km;
+    uint64_t n_pairs = 0;
 
     for (uint64_t i = 0; i < n; i++) {
         const double *si = s_scores + i * k;
@@ -251,6 +246,7 @@ int main(int argc, char **argv) {
             double sa = si[a];
             for (uint64_t b = a; b < k; b++) meat_conley[a * k + b] += sa * si[b];
         }
+        memset(ws_acc, 0, k * sizeof(double));
         double li = s_lat[i];
         double uxi = s_ux[i], uyi = s_uy[i], uzi = s_uz[i];
         int64_t ti = has_time ? s_time[i] : 0;
@@ -278,21 +274,25 @@ int main(int argc, char **argv) {
 
             double ws = 1.0;
             if (kernel_id == 0) {
-                ws = 1.0 - d / cutoff_km;
+                ws = 1.0 - d * inv_cutoff;
             } else if (kernel_id == 2) {
-                double uk = d / cutoff_km;
+                double uk = d * inv_cutoff;
                 ws = 1.0 - uk * uk;
             }
             double w = ws * wt;
             if (w <= 0.0) continue;
 
+            n_pairs++;
             const double *sj = s_scores + j * k;
             for (uint64_t a = 0; a < k; a++) {
-                double wsi = w * si[a];
-                double wsj = w * sj[a];
-                for (uint64_t b = a; b < k; b++) {
-                    meat_conley[a * k + b] += wsi * sj[b] + wsj * si[b];
-                }
+                ws_acc[a] += w * sj[a];
+            }
+        }
+        for (uint64_t a = 0; a < k; a++) {
+            double sia = si[a];
+            double va = ws_acc[a];
+            for (uint64_t b = a; b < k; b++) {
+                meat_conley[a * k + b] += sia * ws_acc[b] + va * si[b];
             }
         }
     }
@@ -301,33 +301,15 @@ int main(int argc, char **argv) {
     }
 
     double dof_scale = ((flags & 1ULL) != 0 && n > k) ? ((double)n / (double)(n - k)) : 1.0;
-    double *v_hc1 = (double *)xmalloc(k * k * sizeof(double));
-    double *v_conley = (double *)xmalloc(k * k * sizeof(double));
-    sandwich(bread, meat_hc, v_hc1, dof_scale, k);
-    sandwich(bread, meat_conley, v_conley, dof_scale, k);
+    sandwich(bread, meat_hc, out->v_hc1, dof_scale, k);
+    sandwich(bread, meat_conley, out->v_conley, dof_scale, k);
 
-    double r2 = (sst > 0.0) ? (1.0 - sse / sst) : 0.0;
+    out->r2 = (sst > 0.0) ? (1.0 - sse / sst) : 0.0;
+    out->n_pairs = n_pairs;
 
-    printf("N_OBS=%llu\n", (unsigned long long)n);
-    printf("K_FEATURES=%llu\n", (unsigned long long)k);
-    printf("KERNEL_ID=%llu\n", (unsigned long long)kernel_id);
-    printf("TIME_LAGS=%llu\n", (unsigned long long)time_lags);
-    printf("CUTOFF_KM=%.6f\n", cutoff_km);
-    printf("R2=%.15f\n", r2);
-    for (uint64_t j = 0; j < k; j++) printf("BETA_%llu=%.15f\n", (unsigned long long)j, beta[j]);
-    for (uint64_t j = 0; j < k; j++) printf("SE_HC1_%llu=%.15f\n", (unsigned long long)j, sqrt(v_hc1[j * k + j]));
-    for (uint64_t j = 0; j < k; j++) printf("SE_CONLEY_%llu=%.15f\n", (unsigned long long)j, sqrt(v_conley[j * k + j]));
-    for (uint64_t a = 0; a < k; a++) {
-        for (uint64_t b = a; b < k; b++) {
-            printf("V_CONLEY_%llu_%llu=%.15f\n", (unsigned long long)a, (unsigned long long)b, v_conley[a * k + b]);
-        }
-    }
-
-    free(raw);
     free(xtx);
     free(xty);
     free(bread);
-    free(beta);
     free(scores);
     free(meat_hc);
     free(lat_rad);
@@ -343,7 +325,114 @@ int main(int argc, char **argv) {
     free(s_scores);
     free(s_time);
     free(meat_conley);
-    free(v_hc1);
-    free(v_conley);
+    free(ws_acc);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "Usage: %s <input.bin> [--warmup W] [--repeats R]\n", argv[0]);
+        return 1;
+    }
+    const char *path = argv[1];
+    int warmup = 0;
+    int repeats = 1;
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) {
+            warmup = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--repeats") == 0 && i + 1 < argc) {
+            repeats = atoi(argv[++i]);
+            if (repeats < 1) repeats = 1;
+        } else {
+            fprintf(stderr, "Unknown argument: %s\n", argv[i]);
+            return 1;
+        }
+    }
+
+    struct stat st;
+    if (stat(path, &st) != 0) die("stat failed");
+    uint64_t file_size = (uint64_t)st.st_size;
+    if (file_size < HDR_SIZE) die("file too small");
+
+    FILE *fp = fopen(path, "rb");
+    if (!fp) die("fopen failed");
+    uint8_t *raw = (uint8_t *)xmalloc(file_size);
+    if (fread(raw, 1, file_size, fp) != file_size) die("fread failed");
+    fclose(fp);
+
+    if (memcmp(raw, "CONLEY01", 8) != 0) die("invalid magic");
+    uint64_t n, k, kernel_id, time_lags, flags;
+    double cutoff_km, radius_km;
+    memcpy(&n, raw + 8, 8);
+    memcpy(&k, raw + 16, 8);
+    memcpy(&kernel_id, raw + 24, 8);
+    memcpy(&time_lags, raw + 32, 8);
+    memcpy(&cutoff_km, raw + 40, 8);
+    memcpy(&radius_km, raw + 48, 8);
+    memcpy(&flags, raw + 56, 8);
+
+    if (n == 0 || k == 0 || kernel_id > 2 || !isfinite(cutoff_km) || cutoff_km <= 0.0 || !isfinite(radius_km) || radius_km <= 0.0) {
+        die("invalid header");
+    }
+    int has_time = (flags & 2ULL) != 0;
+    uint64_t expected = HDR_SIZE + (n * k + 3 * n) * sizeof(double) + (has_time ? n * sizeof(int64_t) : 0);
+    if (file_size != expected) die("size mismatch");
+
+    const double *x = (const double *)(raw + HDR_SIZE);
+    const double *y = x + n * k;
+    const double *lat_deg = y + n;
+    const double *lon_deg = lat_deg + n;
+    const int64_t *time_arr = has_time ? (const int64_t *)(lon_deg + n) : NULL;
+
+    for (uint64_t i = 0; i < n * k; i++) if (!isfinite(x[i])) die("non-finite X");
+    for (uint64_t i = 0; i < n; i++) {
+        if (!isfinite(y[i]) || !isfinite(lat_deg[i]) || !isfinite(lon_deg[i])) die("non-finite y/coords");
+    }
+
+    KernelOut out;
+    out.beta = (double *)xmalloc(k * sizeof(double));
+    out.v_hc1 = (double *)xmalloc(k * k * sizeof(double));
+    out.v_conley = (double *)xmalloc(k * k * sizeof(double));
+
+    for (int w = 0; w < warmup; w++) {
+        run_conley_kernel(x, y, lat_deg, lon_deg, time_arr, n, k, kernel_id, time_lags, cutoff_km, radius_km, flags, has_time, &out);
+    }
+
+    double *times_ms = (double *)xmalloc((size_t)repeats * sizeof(double));
+    for (int r = 0; r < repeats; r++) {
+        double t0 = now_ms();
+        run_conley_kernel(x, y, lat_deg, lon_deg, time_arr, n, k, kernel_id, time_lags, cutoff_km, radius_km, flags, has_time, &out);
+        double t1 = now_ms();
+        times_ms[r] = t1 - t0;
+    }
+
+    qsort(times_ms, (size_t)repeats, sizeof(double), cmp_double);
+    double med_ms = (repeats % 2 == 1)
+        ? times_ms[repeats / 2]
+        : 0.5 * (times_ms[repeats / 2 - 1] + times_ms[repeats / 2]);
+
+    printf("N_OBS=%llu\n", (unsigned long long)n);
+    printf("K_FEATURES=%llu\n", (unsigned long long)k);
+    printf("KERNEL_ID=%llu\n", (unsigned long long)kernel_id);
+    printf("TIME_LAGS=%llu\n", (unsigned long long)time_lags);
+    printf("CUTOFF_KM=%.6f\n", cutoff_km);
+    printf("N_PAIRS=%llu\n", (unsigned long long)out.n_pairs);
+    printf("KERNEL_MEDIAN_MS=%.6f\n", med_ms);
+    printf("KERNEL_MIN_MS=%.6f\n", times_ms[0]);
+    printf("KERNEL_MAX_MS=%.6f\n", times_ms[repeats - 1]);
+    printf("R2=%.15f\n", out.r2);
+    for (uint64_t j = 0; j < k; j++) printf("BETA_%llu=%.15f\n", (unsigned long long)j, out.beta[j]);
+    for (uint64_t j = 0; j < k; j++) printf("SE_HC1_%llu=%.15f\n", (unsigned long long)j, sqrt(out.v_hc1[j * k + j]));
+    for (uint64_t j = 0; j < k; j++) printf("SE_CONLEY_%llu=%.15f\n", (unsigned long long)j, sqrt(out.v_conley[j * k + j]));
+    for (uint64_t a = 0; a < k; a++) {
+        for (uint64_t b = a; b < k; b++) {
+            printf("V_CONLEY_%llu_%llu=%.15f\n", (unsigned long long)a, (unsigned long long)b, out.v_conley[a * k + b]);
+        }
+    }
+
+    free(times_ms);
+    free(out.beta);
+    free(out.v_hc1);
+    free(out.v_conley);
+    free(raw);
     return 0;
 }

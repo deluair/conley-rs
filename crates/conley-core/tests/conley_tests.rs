@@ -4,8 +4,14 @@ use conley_core::distance::{
 };
 use conley_core::estimator::{fit_conley, ConleyConfig, ConleyInput};
 use conley_core::hdfe::{absorb_hdfe, HdfeSpec};
-use conley_core::linalg::{invert_matrix, sandwich, xt_x};
+use conley_core::inference::{
+    compute_cluster_vcov, compute_driscoll_kraay_vcov, compute_hc_vcov,
+    compute_twoway_cluster_vcov, spatial_block_ids, wild_cluster_bootstrap, CrvType, HcType,
+    WildBootstrapConfig, WildWeight,
+};
+use conley_core::linalg::{invert_matrix, sandwich, solve_linear, xt_x, xt_y};
 use conley_core::scpc::{compute_scpc, ScpcConfig};
+use conley_core::spatial_index::BallTree;
 
 type SampleData = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<i64>);
 
@@ -133,7 +139,6 @@ fn ball_tree_matches_brute_force_across_all_kernels_and_cutoffs() {
 
 #[test]
 fn hdfe_two_way_singleton_drop_and_absorbed_dof() {
-    // 2-way FE with an intentional singleton in obs 0
     let fe1 = vec![99, 1, 1, 2, 2, 3, 3, 4, 4];
     let fe2 = vec![10, 10, 20, 10, 20, 30, 40, 30, 40];
     let y = vec![100.0, 2.0, 5.0, 4.0, 9.0, 11.0, 13.0, 15.0, 18.0];
@@ -147,20 +152,17 @@ fn hdfe_two_way_singleton_drop_and_absorbed_dof() {
     let res = absorb_hdfe(&y, &x, 1, &[], 0, &spec).expect("absorb_hdfe");
     assert_eq!(res.n_dropped_singletons, 1);
     assert_eq!(res.kept_indices, vec![1, 2, 3, 4, 5, 6, 7, 8]);
-    // Remaining graph has 2 disconnected bipartite components: {1,2}x{10,20} and {3,4}x{30,40}
-    // df_a = 4 + 4 - 2 = 6
     assert_eq!(res.df_a, 6);
-    // Verify demeaned columns have zero group means
     let mean_y: f64 = res.y_tilde.iter().sum::<f64>() / (res.y_tilde.len() as f64);
     assert!(mean_y.abs() < 1e-11);
 }
 
 #[test]
-fn twostage_iv_acreg_and_hdfe_estimation() {
-    let n = 100;
+fn twostage_iv_acreg_hdfe_and_sargan_overid() {
+    let n = 120;
     let mut y = Vec::with_capacity(n);
     let mut x = Vec::with_capacity(n * 2);
-    let mut z = Vec::with_capacity(n);
+    let mut z = Vec::with_capacity(n * 2);
     let mut lat = Vec::with_capacity(n);
     let mut lon = Vec::with_capacity(n);
     let mut fe1 = Vec::with_capacity(n);
@@ -176,14 +178,16 @@ fn twostage_iv_acreg_and_hdfe_estimation() {
         fe1.push(g);
         lat.push(23.0 + (i as f64) * 0.02);
         lon.push(90.0 + (i as f64) * 0.02);
-        let z_i = next_u() * 2.0 + (g as f64) * 0.2;
+        let z1 = next_u() * 2.0 + (g as f64) * 0.2;
+        let z2 = next_u() * 2.0 - (g as f64) * 0.1;
         let u_i = next_u() * 0.5;
         let x_exog = next_u();
-        let x_endog = 1.2 * z_i + 0.6 * x_exog + 0.7 * u_i + next_u() * 0.2;
+        let x_endog = 1.2 * z1 - 0.9 * z2 + 0.6 * x_exog + 0.7 * u_i + next_u() * 0.2;
         let y_i = 0.5 * x_exog + 2.5 * x_endog + (g as f64) * 1.1 + u_i;
         x.push(x_exog);
         x.push(x_endog);
-        z.push(z_i);
+        z.push(z1);
+        z.push(z2);
         y.push(y_i);
     }
 
@@ -201,14 +205,300 @@ fn twostage_iv_acreg_and_hdfe_estimation() {
         time: None,
         fe_cols: vec![fe1],
         endog_cols: vec![1],
-        z_excl: Some((&z, 1)),
+        z_excl: Some((&z, 2)),
         network: None,
     };
-    let res = fit_conley(&input, &cfg).expect("2SLS HDFE should succeed");
+    let res = fit_conley(&input, &cfg).expect("overidentified 2SLS HDFE should succeed");
     assert!((res.beta[0] - 0.5).abs() < 0.25);
     assert!((res.beta[1] - 2.5).abs() < 0.25);
     assert!(res.first_stage_f.expect("first stage F") > 20.0);
+    let sg = res.sargan_overid.expect("Sargan overidentification test");
+    assert_eq!(sg.df, 1);
+    assert!(sg.stat >= 0.0 && sg.stat.is_finite());
+    assert!(sg.p_value > 0.01 && sg.p_value <= 1.0);
     assert_eq!(res.cutoff_results.len(), 2);
+}
+
+#[test]
+fn pivoted_qr_drops_collinear_columns_and_matches_full_rank() {
+    let n = 80;
+    let (y, x3, lat, lon, _) = gen_sample(n, 777111);
+    // Append a 4th column that is an exact linear combination: 2*x0 - 3*x1 + 0.5*x2
+    let mut x4 = Vec::with_capacity(n * 4);
+    for i in 0..n {
+        let a = x3[i * 3];
+        let b = x3[i * 3 + 1];
+        let c = x3[i * 3 + 2];
+        x4.push(a);
+        x4.push(b);
+        x4.push(c);
+        x4.push(2.0 * a - 3.0 * b + 0.5 * c);
+    }
+
+    let cfg_strict = ConleyConfig {
+        cutoffs: vec![150.0],
+        allow_rank_deficient: false,
+        ..ConleyConfig::default()
+    };
+    let inp4 = ConleyInput {
+        y: &y,
+        x: &x4,
+        k: 4,
+        coord_a: &lat,
+        coord_b: &lon,
+        time: None,
+        fe_cols: Vec::new(),
+        endog_cols: Vec::new(),
+        z_excl: None,
+        network: None,
+    };
+    assert!(fit_conley(&inp4, &cfg_strict).is_err());
+
+    let cfg_qr = ConleyConfig {
+        cutoffs: vec![150.0],
+        allow_rank_deficient: true,
+        compute_hc_suite: true,
+        ..ConleyConfig::default()
+    };
+    let res4 = fit_conley(&inp4, &cfg_qr).expect("pivoted QR should handle collinearity");
+    assert_eq!(res4.rank, 3);
+    assert_eq!(res4.dropped_collinear.len(), 1);
+
+    let inp3 = ConleyInput {
+        y: &y,
+        x: &x3,
+        k: 3,
+        coord_a: &lat,
+        coord_b: &lon,
+        time: None,
+        fe_cols: Vec::new(),
+        endog_cols: Vec::new(),
+        z_excl: None,
+        network: None,
+    };
+    let res3 = fit_conley(&inp3, &cfg_qr).expect("full-rank fit");
+    // Fitted residuals and R^2 must be identical to machine precision
+    assert!((res4.r2_within - res3.r2_within).abs() < 1e-12);
+    for i in 0..n {
+        assert!((res4.residuals[i] - res3.residuals[i]).abs() < 1e-11);
+    }
+}
+
+#[test]
+fn hc_suite_crv1_crv2_crv3_twoway_driscoll_kraay_moran_and_wild_bootstrap() {
+    let n = 100;
+    let k = 3;
+    let (y, x, lat, lon, time) = gen_sample(n, 2026_1230);
+    let cl1: Vec<u64> = (0..n).map(|i| (i % 10) as u64).collect();
+    let cl2: Vec<u64> = (0..n).map(|i| (i / 20) as u64).collect();
+
+    let cfg = ConleyConfig {
+        cutoffs: vec![150.0],
+        compute_hc_suite: true,
+        compute_moran: true,
+        ..ConleyConfig::default()
+    };
+    let inp = ConleyInput {
+        y: &y,
+        x: &x,
+        k,
+        coord_a: &lat,
+        coord_b: &lon,
+        time: Some(&time),
+        fe_cols: Vec::new(),
+        endog_cols: Vec::new(),
+        z_excl: None,
+        network: None,
+    };
+    let res = fit_conley(&inp, &cfg).expect("fit with HC suite + Moran");
+    let s0 = res.se_hc0.as_ref().expect("HC0");
+    let s2 = res.se_hc2.as_ref().expect("HC2");
+    let s3 = res.se_hc3.as_ref().expect("HC3");
+    for j in 0..k {
+        assert!(s0[j] < res.se_hc1[j]);
+        assert!(s0[j] < s2[j] && s2[j] < s3[j]);
+    }
+    // Verify compute_hc_vcov HC2 matches directly
+    let v2 = compute_hc_vcov(
+        &res.x_hat,
+        &res.residuals,
+        &res.bread,
+        &res.leverage,
+        n,
+        k,
+        k,
+        0,
+        HcType::Hc2,
+    )
+    .expect("HC2");
+    for j in 0..k {
+        assert!((v2[j * k + j].sqrt() - s2[j]).abs() < 1e-14);
+    }
+
+    // CRV1, CRV2, CRV3
+    let c1 = compute_cluster_vcov(
+        &res.x_hat,
+        &res.residuals,
+        &res.bread,
+        &cl1,
+        n,
+        k,
+        k,
+        0,
+        CrvType::Crv1,
+    )
+    .expect("CRV1");
+    let c2 = compute_cluster_vcov(
+        &res.x_hat,
+        &res.residuals,
+        &res.bread,
+        &cl1,
+        n,
+        k,
+        k,
+        0,
+        CrvType::Crv2,
+    )
+    .expect("CRV2");
+    let c3 = compute_cluster_vcov(
+        &res.x_hat,
+        &res.residuals,
+        &res.bread,
+        &cl1,
+        n,
+        k,
+        k,
+        0,
+        CrvType::Crv3,
+    )
+    .expect("CRV3");
+    assert_eq!(c1.n_clusters, 10);
+    assert!(c2.se.iter().all(|&v| v > 0.0 && v.is_finite()));
+
+    // Verify CRV3 Woodbury formula against explicit leave-one-cluster-out OLS refits!
+    let mut loo_betas: Vec<Vec<f64>> = Vec::new();
+    for g in 0..10u64 {
+        let mut xg = Vec::new();
+        let mut yg = Vec::new();
+        for i in 0..n {
+            if cl1[i] != g {
+                xg.extend_from_slice(&x[i * k..(i + 1) * k]);
+                yg.push(y[i]);
+            }
+        }
+        let ng = yg.len();
+        let bg = solve_linear(&xt_x(&xg, ng, k), &xt_y(&xg, &yg, ng, k), k).expect("LOO OLS");
+        loo_betas.push(bg);
+    }
+    let mut mean_b = vec![0.0; k];
+    for b in &loo_betas {
+        for j in 0..k {
+            mean_b[j] += b[j] / 10.0;
+        }
+    }
+    for j in 0..k {
+        let var_j: f64 = loo_betas
+            .iter()
+            .map(|b| (b[j] - mean_b[j]).powi(2))
+            .sum::<f64>()
+            * (9.0 / 10.0);
+        assert!(
+            (c3.vcov[j * k + j] - var_j).abs() < 1e-11,
+            "CRV3 Woodbury mismatch on j={j}: {} vs {}",
+            c3.vcov[j * k + j],
+            var_j
+        );
+    }
+
+    // Two-way CGM clustering
+    let (_, se_2w, g1, g2) = compute_twoway_cluster_vcov(
+        &res.x_hat,
+        &res.residuals,
+        &res.bread,
+        &cl1,
+        &cl2,
+        n,
+        k,
+        k,
+        0,
+        true,
+    )
+    .expect("two-way CGM");
+    assert_eq!((g1, g2), (10, 5));
+    assert!(se_2w.iter().all(|&v| v > 0.0 && v.is_finite()));
+
+    // Driscoll-Kraay SCC panel VCE
+    let (_, se_dk, t_cnt) = compute_driscoll_kraay_vcov(
+        &res.x_hat,
+        &res.residuals,
+        &res.bread,
+        &time,
+        n,
+        k,
+        k,
+        0,
+        1,
+        true,
+    )
+    .expect("Driscoll-Kraay");
+    assert_eq!(t_cnt, 5);
+    assert!(se_dk.iter().all(|&v| v > 0.0 && v.is_finite()));
+
+    // Moran's I verified against brute-force O(N^2) formula
+    let mr = res.moran.expect("Moran's I");
+    let mean_u = res.residuals.iter().sum::<f64>() / (n as f64);
+    let mut s0_brute = 0.0;
+    let mut num_brute = 0.0;
+    let mut den_brute = 0.0;
+    for i in 0..n {
+        let zi = res.residuals[i] - mean_u;
+        den_brute += zi * zi;
+        for j in 0..n {
+            if i == j {
+                continue;
+            }
+            let d = haversine_km(lat[i], lon[i], lat[j], lon[j], 6371.0);
+            let w = SpatialKernel::Bartlett.weight(d, 150.0);
+            if w > 0.0 {
+                s0_brute += w;
+                num_brute += w * zi * (res.residuals[j] - mean_u);
+            }
+        }
+    }
+    let i_brute = ((n as f64) / s0_brute) * (num_brute / den_brute);
+    assert!((mr.moran_i - i_brute).abs() < 1e-12);
+    assert!(mr.p_value >= 0.0 && mr.p_value <= 1.0);
+
+    // Wild bootstrap (Rademacher + Webb-6 on spatial blocks)
+    let blocks = spatial_block_ids(&lat, &lon, 4);
+    let wb = wild_cluster_bootstrap(
+        &res.beta,
+        &res.x_hat,
+        &res.residuals,
+        &res.bread,
+        &blocks,
+        n,
+        k,
+        &WildBootstrapConfig {
+            reps: 199,
+            weights: WildWeight::Webb6,
+            seed: 42,
+            alpha: 0.05,
+        },
+    )
+    .expect("wild bootstrap");
+    assert_eq!(wb.reps, 199);
+    assert!(wb.se.iter().all(|&v| v > 0.0 && v.is_finite()));
+    for j in 0..k {
+        assert!(wb.ci_low[j] < wb.ci_high[j]);
+    }
+
+    // Verify BallTree::morans_i standalone matches
+    let tree = BallTree::build(DistanceMetric::default(), &lat, &lon).expect("tree");
+    let mr2 = tree
+        .morans_i(&res.residuals, 150.0, SpatialKernel::Bartlett)
+        .expect("standalone moran");
+    assert!((mr.moran_i - mr2.moran_i).abs() < 1e-14);
 }
 
 #[test]
@@ -239,12 +529,11 @@ fn network_shortest_path_hac_and_scpc() {
         network: Some((&graph, &node_ids)),
     };
     let res = fit_conley(&input, &cfg).expect("network HAC");
-    let bread = invert_matrix(&xt_x(&res.x_hat, res.n_obs, res.k), res.k).expect("bread");
     let scpc = compute_scpc(
         &res.beta,
         &res.x_hat,
         &res.residuals,
-        &bread,
+        &res.bread,
         &lat,
         &lon,
         res.k,
@@ -287,8 +576,6 @@ fn wgs84_and_binary_roundtrip_and_error_guards() {
 
 #[test]
 fn bartlett_product_diagonal_corner_not_pruned_by_ball_tree() {
-    // Two points separated by dy = 85 km, dx = 85 km (radial dist ~ 120.2 km > 100 km)
-    // MUST still interact under BartlettProduct with cutoff = 100 km.
     let dlat = 85.0 / 111.0;
     let dlon = 85.0 / (111.0 * (23.0_f64).to_radians().cos());
     let lat = vec![23.0, 23.0 + dlat, 24.5, 24.5 + dlat];
@@ -408,13 +695,11 @@ fn balanced_panel_scpc_collapses_colocated_locations() {
         network: None,
     };
     let res = fit_conley(&input, &cfg).expect("panel OLS");
-    let bread = invert_matrix(&xt_x(&res.x_hat, res.n_obs, res.k), res.k).expect("bread");
-
     let scpc = compute_scpc(
         &res.beta,
         &res.x_hat,
         &res.residuals,
-        &bread,
+        &res.bread,
         &lat,
         &lon,
         res.k,
@@ -426,7 +711,6 @@ fn balanced_panel_scpc_collapses_colocated_locations() {
     assert!(scpc.se_scpc.iter().all(|&v| v > 0.0 && v.is_finite()));
     assert!(scpc.cv_scpc.iter().all(|&cv| cv >= 1.96 && cv.is_finite()));
 
-    // Verify exact equivalence to passing pre-summed location scores (25x1)
     let mut sum_x = vec![0.0; n_loc * k];
     let ones_res = vec![1.0; n_loc];
     for i in 0..n {
@@ -439,7 +723,7 @@ fn balanced_panel_scpc_collapses_colocated_locations() {
         &res.beta,
         &sum_x,
         &ones_res,
-        &bread,
+        &res.bread,
         &loc_lat,
         &loc_lon,
         k,

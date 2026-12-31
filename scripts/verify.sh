@@ -35,8 +35,9 @@ u3 = "dulal" + "m[45]"
 u4 = "mac" + "mini"
 u5 = "agent" + "box[23]?"
 private_user_re = re.compile(r"\b(" + "|".join((u1, u2, u3, u4, u5)) + r")\b", re.IGNORECASE)
-text_suffixes = {".py", ".c", ".h", ".rs", ".sh", ".md", ".json", ".toml", ".txt", ".csv"}
+text_suffixes = {".py", ".c", ".h", ".rs", ".sh", ".md", ".json", ".toml", ".txt", ".csv", ".do"}
 skip_dirs = {".git", "target", "__pycache__", ".venv", ".pytest_cache", ".ruff_cache", "build"}
+runner_files = {".prompt.txt", ".run.log", ".runner.sh", ".status", ".events.jsonl", ".last.md"}
 hygiene_test = pathlib.Path("tests/test_binary_hygiene.py")
 
 leaks = []
@@ -45,6 +46,8 @@ for p in root.rglob("*"):
         continue
     rel = p.relative_to(root)
     if any(part in skip_dirs for part in rel.parts):
+        continue
+    if p.name in runner_files or p.name.endswith(".DONE"):
         continue
     if p.suffix.lower() not in text_suffixes or rel == hygiene_test:
         continue
@@ -63,7 +66,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --release
 
-echo "[Gate 4/6] Silicon ARM64+NEON emission, byte-repro, strict C -O3 baseline, and dataset manifest..."
+echo "[Gate 4/6] Silicon ARM64+NEON emission, byte-repro, symmetric C -O3 baseline, and real-data manifest..."
 mkdir -p build
 PYTHONPATH=. python3 silicon/kernel_conley.py
 TMP_ARM="$(mktemp /tmp/silicon_conley_repro.XXXXXX)"
@@ -75,13 +78,23 @@ cmp -s build/silicon_conley "$TMP_ARM" || {
 }
 rm -f "$TMP_ARM"
 clang -O3 -mcpu=native -Wall -Wextra -Werror baselines/c/conley.c -lm -o build/c_conley
-uv run --with numpy python3 data/generate_data.py --check
+if [[ -x "/tmp/sota-venv/bin/python" ]]; then
+    PY_BENCH="/tmp/sota-venv/bin/python"
+else
+    PY_BENCH="python3"
+fi
+"$PY_BENCH" data/generate_data.py --build-real-bins --check
+test -f data/MANIFEST.md
 
-echo "[Gate 5/6] Python lint (ruff) and pytest (binary hygiene + Class A parity + R fixest)..."
+echo "[Gate 5/6] Python lint (ruff) and pytest (binary hygiene + real-data & R parity)..."
 uvx ruff check silicon/ baselines/ tests/ benchmarks/ data/
 PYTHONPATH=. uv run --with pytest,numpy pytest -q tests/
 
-echo "[Gate 6/6] Live 5-way benchmark & parity check against committed benchmarks/results.json..."
-uv run --with numpy,scipy python3 benchmarks/run_benchmarks.py --check
+echo "[Gate 6/6] Live multi-engine real-data benchmark & parity check against benchmarks/results.json..."
+if [[ -x "/tmp/sota-venv/bin/python" ]]; then
+    PYTHONPATH=. /tmp/sota-venv/bin/python benchmarks/run_benchmarks.py --check
+else
+    PYTHONPATH=. uv run --with numpy,scipy python3 benchmarks/run_benchmarks.py --check
+fi
 
 echo "ALL 6 GATES PASSED."

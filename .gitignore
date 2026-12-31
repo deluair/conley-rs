@@ -9,3 +9,12 @@ __pycache__/
 *.bin
 !data/*.bin
 Cargo.lock
+*.log
+*.dta
+.status
+.prompt.txt
+.runner.sh
+.run.log
+.events.jsonl
+.last.md
+*.DONE

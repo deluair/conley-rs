@@ -1,16 +1,19 @@
 //! Integrated OLS / 2SLS / Multi-way HDFE estimator with Conley (1999) spatial,
-//! spatio-temporal, and weighted-network HAC variance-covariance matrices.
+//! spatio-temporal, and weighted-network HAC variance-covariance matrices,
+//! pivoted-QR rank-deficiency handling, HC0–HC3, CRV1–CRV3, Driscoll-Kraay SCC,
+//! Moran's I spatial diagnostics, and Sargan overidentification tests.
 
 use std::collections::HashMap;
 
 use crate::distance::{DistanceMetric, NetworkGraph, SpatialKernel, TemporalKernel};
 use crate::error::{ConleyError, Result};
 use crate::hdfe::{absorb_hdfe, HdfeSpec};
+use crate::inference::{compute_hc_vcov, compute_sargan_overid, HcType, SarganResult};
 use crate::linalg::{
-    clip_psd, invert_matrix, mat_mul, normal_two_sided_p, sandwich, solve_linear,
-    student_t_two_sided_p, xt_x, xt_y,
+    clip_psd_with_min, invert_matrix, mat_mul, normal_two_sided_p, qr_solve_pivoted, sandwich,
+    solve_linear, student_t_two_sided_p, xt_x, xt_y,
 };
-use crate::spatial_index::BallTree;
+use crate::spatial_index::{BallTree, MoranResult};
 
 /// Configuration for `fit_conley`.
 #[derive(Debug, Clone)]
@@ -23,7 +26,7 @@ pub struct ConleyConfig {
     pub cutoffs: Vec<f64>,
     /// Optional Newey-West temporal kernel for panel spatio-temporal HAC.
     pub time_kernel: Option<TemporalKernel>,
-    /// Whether to apply finite-sample DoF correction `N / (N - K - df_a)`.
+    /// Whether to apply finite-sample DoF correction `N / (N - rank - df_a)`.
     pub dof_adj: bool,
     /// Whether to project non-PSD Conley VCEs onto the PSD cone (`fixest::vcov_fix`).
     pub vcov_fix: bool,
@@ -35,6 +38,13 @@ pub struct ConleyConfig {
     pub hdfe_max_iter: usize,
     /// Optional explicit worker thread count (`None` = auto).
     pub threads: Option<usize>,
+    /// If `true`, collinear regressors are automatically detected and dropped via column-pivoted QR
+    /// (matching Stata `reghdfe` / R `fixest`). If `false`, rank-deficient designs return `SingularMatrix`.
+    pub allow_rank_deficient: bool,
+    /// Whether to compute HC0, HC2, and HC3 leverage-adjusted standard errors alongside HC1.
+    pub compute_hc_suite: bool,
+    /// Whether to compute Moran's I spatial residual autocorrelation diagnostic at the first cutoff.
+    pub compute_moran: bool,
 }
 
 impl Default for ConleyConfig {
@@ -50,6 +60,9 @@ impl Default for ConleyConfig {
             hdfe_tol: 1e-12,
             hdfe_max_iter: 2000,
             threads: None,
+            allow_rank_deficient: false,
+            compute_hc_suite: false,
+            compute_moran: false,
         }
     }
 }
@@ -96,6 +109,12 @@ pub struct CutoffResult {
     pub p_value: Vec<f64>,
     /// `true` if negative eigenvalues were clipped when `vcov_fix = true`.
     pub was_psd_fixed: bool,
+    /// Minimum eigenvalue of `vcov_raw` (`None` unless `vcov_fix` or diagnostics computed).
+    pub min_eigenvalue: Option<f64>,
+    /// Number of active undirected neighbor pairs (`i < j` with `w_ij > 0`).
+    pub n_pairs: u64,
+    /// Average spatial neighbors per observation (`2 * n_pairs / n_obs`).
+    pub avg_neighbors: f64,
 }
 
 /// Full estimation output from `fit_conley`.
@@ -107,22 +126,40 @@ pub struct ConleyResult {
     pub n_dropped_singletons: usize,
     /// Number of regressors `K`.
     pub k: usize,
+    /// Numerical column rank of the design matrix (`<= k`).
+    pub rank: usize,
+    /// 0-based indices of collinear columns dropped via pivoted QR (`empty` when full rank).
+    pub dropped_collinear: Vec<usize>,
     /// Absorbed fixed-effect degrees of freedom (`df_a`).
     pub df_a: usize,
-    /// Residual degrees of freedom (`n_obs - k - df_a`, clamped to `>= 1`).
+    /// Residual degrees of freedom (`n_obs - rank - df_a`, clamped to `>= 1`).
     pub df_resid: usize,
     /// Estimated regression coefficients (`K`).
     pub beta: Vec<f64>,
+    /// Embedded `K x K` bread matrix `(X_hat^T X_hat)^{-1}` (zeros for collinear columns).
+    pub bread: Vec<f64>,
+    /// Diagonal hat-matrix leverages `h_ii` (`n_obs`, computed when `compute_hc_suite` or QR used).
+    pub leverage: Vec<f64>,
     /// Structural residuals `y_tilde - X_tilde * beta` (length `n_obs`).
     pub residuals: Vec<f64>,
     /// Model `R^2` (within `R^2` when fixed effects are present).
     pub r2_within: f64,
-    /// First-stage Cragg-Donald / F-statistic for 2SLS models (`None` for OLS).
+    /// First-stage Cragg-Donald / partial F-statistic for 2SLS models (`None` for OLS).
     pub first_stage_f: Option<f64>,
+    /// Sargan overidentification chi-square test when overidentified (`K_z > K_endog`).
+    pub sargan_overid: Option<SarganResult>,
     /// HC1 heteroskedasticity-robust VCE (`K x K`).
     pub vcov_hc1: Vec<f64>,
     /// HC1 standard errors (`K`).
     pub se_hc1: Vec<f64>,
+    /// Optional HC0 standard errors (`K`).
+    pub se_hc0: Option<Vec<f64>>,
+    /// Optional HC2 leverage-adjusted standard errors (`K`).
+    pub se_hc2: Option<Vec<f64>>,
+    /// Optional HC3 MacKinnon-White standard errors (`K`).
+    pub se_hc3: Option<Vec<f64>>,
+    /// Optional Moran's I residual spatial autocorrelation test (evaluated at `cutoffs[0]`).
+    pub moran: Option<MoranResult>,
     /// Spatial / network Conley HAC results, one per configured cutoff.
     pub cutoff_results: Vec<CutoffResult>,
     /// Retained observation indices (for downstream SCPC / diagnostics).
@@ -252,70 +289,114 @@ pub fn fit_conley(input: &ConleyInput<'_>, config: &ConleyConfig) -> Result<Conl
     let x_tilde = &hdfe.x_tilde;
 
     // OLS or 2SLS / IV estimation (Colella et al. 2019 acreg)
-    let (beta, bread, x_hat, first_stage_f) = if input.endog_cols.is_empty() {
-        let xtx = xt_x(x_tilde, n, k);
-        let xty = xt_y(x_tilde, y_tilde, n, k);
-        let beta = solve_linear(&xtx, &xty, k)?;
-        let bread = invert_matrix(&xtx, k)?;
-        (beta, bread, x_tilde.clone(), None)
-    } else {
-        // Full instrument matrix Z_all = [X_exog, Z_excl]
-        let mut is_endog = vec![false; k];
-        for &ec in &input.endog_cols {
-            is_endog[ec] = true;
-        }
-        let exog_cols: Vec<usize> = (0..k).filter(|&c| !is_endog[c]).collect();
-        let k_exog = exog_cols.len();
-        let k_all = k_exog + k_z;
-        let mut z_all = vec![0.0_f64; n * k_all];
-        for i in 0..n {
-            for (pos, &ec) in exog_cols.iter().enumerate() {
-                z_all[i * k_all + pos] = x_tilde[i * k + ec];
+    let (beta, bread, x_hat, rank, dropped_collinear, leverage, first_stage_f, z_all_for_sargan) =
+        if input.endog_cols.is_empty() {
+            if config.allow_rank_deficient {
+                let qr = qr_solve_pivoted(x_tilde, y_tilde, n, k, 1e-11)?;
+                (
+                    qr.beta,
+                    qr.bread,
+                    x_tilde.clone(),
+                    qr.rank,
+                    qr.dropped_cols,
+                    qr.leverage,
+                    None,
+                    None,
+                )
+            } else {
+                // Fast normal-equation path for full-rank benchmarks (identical to C -O3 & Silicon)
+                let xtx = xt_x(x_tilde, n, k);
+                let xty = xt_y(x_tilde, y_tilde, n, k);
+                let beta = solve_linear(&xtx, &xty, k)?;
+                let bread = invert_matrix(&xtx, k)?;
+                let lev = if config.compute_hc_suite {
+                    compute_leverage(x_tilde, &bread, n, k)
+                } else {
+                    Vec::new()
+                };
+                (beta, bread, x_tilde.clone(), k, Vec::new(), lev, None, None)
             }
-            z_all[i * k_all + k_exog..i * k_all + k_all]
-                .copy_from_slice(&hdfe.z_tilde[i * k_z..(i + 1) * k_z]);
-        }
+        } else {
+            // Full instrument matrix Z_all = [X_exog, Z_excl]
+            let mut is_endog = vec![false; k];
+            for &ec in &input.endog_cols {
+                is_endog[ec] = true;
+            }
+            let exog_cols: Vec<usize> = (0..k).filter(|&c| !is_endog[c]).collect();
+            let k_exog = exog_cols.len();
+            let k_all = k_exog + k_z;
+            let mut z_all = vec![0.0_f64; n * k_all];
+            for i in 0..n {
+                for (pos, &ec) in exog_cols.iter().enumerate() {
+                    z_all[i * k_all + pos] = x_tilde[i * k + ec];
+                }
+                z_all[i * k_all + k_exog..i * k_all + k_all]
+                    .copy_from_slice(&hdfe.z_tilde[i * k_z..(i + 1) * k_z]);
+            }
 
-        let ztz = xt_x(&z_all, n, k_all);
-        let ztz_inv = invert_matrix(&ztz, k_all)?;
+            let ztz = xt_x(&z_all, n, k_all);
+            let ztz_inv = invert_matrix(&ztz, k_all)?;
 
-        // Project each column of X_tilde onto span(Z_all) -> X_hat
-        let mut ztx = vec![0.0_f64; k_all * k];
-        for i in 0..n {
-            let zr = &z_all[i * k_all..(i + 1) * k_all];
-            let xr = &x_tilde[i * k..(i + 1) * k];
-            for a in 0..k_all {
-                let za = zr[a];
-                for b in 0..k {
-                    ztx[a * k + b] += za * xr[b];
+            // Project each column of X_tilde onto span(Z_all) -> X_hat
+            let mut ztx = vec![0.0_f64; k_all * k];
+            for i in 0..n {
+                let zr = &z_all[i * k_all..(i + 1) * k_all];
+                let xr = &x_tilde[i * k..(i + 1) * k];
+                for a in 0..k_all {
+                    let za = zr[a];
+                    for b in 0..k {
+                        ztx[a * k + b] += za * xr[b];
+                    }
                 }
             }
-        }
-        let gamma = mat_mul(&ztz_inv, &ztx, k_all, k_all, k);
-        let x_hat = mat_mul(&z_all, &gamma, n, k_all, k);
+            let gamma = mat_mul(&ztz_inv, &ztx, k_all, k_all, k);
+            let x_hat = mat_mul(&z_all, &gamma, n, k_all, k);
 
-        // Second-stage normal equations: (X_hat^T X_tilde) beta = X_hat^T y_tilde
-        // Note: X_hat^T X_tilde = X_hat^T X_hat is symmetric positive definite!
-        let xh_txh = xt_x(&x_hat, n, k);
-        let xh_ty = xt_y(&x_hat, y_tilde, n, k);
-        let beta = solve_linear(&xh_txh, &xh_ty, k)?;
-        let bread = invert_matrix(&xh_txh, k)?;
+            // Second-stage normal equations
+            let (beta, bread, rank, dropped_cols, lev) = if config.allow_rank_deficient {
+                let qr = qr_solve_pivoted(&x_hat, y_tilde, n, k, 1e-11)?;
+                (qr.beta, qr.bread, qr.rank, qr.dropped_cols, qr.leverage)
+            } else {
+                let xh_txh = xt_x(&x_hat, n, k);
+                let xh_ty = xt_y(&x_hat, y_tilde, n, k);
+                let beta = solve_linear(&xh_txh, &xh_ty, k)?;
+                let bread = invert_matrix(&xh_txh, k)?;
+                let lev = if config.compute_hc_suite {
+                    compute_leverage(&x_hat, &bread, n, k)
+                } else {
+                    Vec::new()
+                };
+                (beta, bread, k, Vec::new(), lev)
+            };
 
-        // First-stage F-statistic (for single endogenous regressor, exact partial F; for multiple, average min-eigenvalue F)
-        let f_stat = compute_first_stage_f(
-            x_tilde,
-            k,
-            &exog_cols,
-            &input.endog_cols,
-            &z_all,
-            &x_hat,
-            k_all,
-            k_z,
-            n,
-            hdfe.df_a,
-        );
-        (beta, bread, x_hat, f_stat)
-    };
+            let f_stat = compute_first_stage_f(
+                x_tilde,
+                k,
+                &exog_cols,
+                &input.endog_cols,
+                &z_all,
+                &x_hat,
+                k_all,
+                k_z,
+                n,
+                hdfe.df_a,
+            );
+            let df_overid = k_z.saturating_sub(input.endog_cols.len());
+            (
+                beta,
+                bread,
+                x_hat,
+                rank,
+                dropped_cols,
+                lev,
+                f_stat,
+                if df_overid > 0 {
+                    Some((z_all, k_all, df_overid))
+                } else {
+                    None
+                },
+            )
+        };
 
     // Structural residuals u_i = y_tilde_i - x_tilde_i^T beta and scores s_i = x_hat_i * u_i
     let mut residuals = vec![0.0_f64; n];
@@ -348,7 +429,11 @@ pub fn fit_conley(input: &ConleyInput<'_>, config: &ConleyConfig) -> Result<Conl
     }
     let r2_within = if sst > 0.0 { 1.0 - sse / sst } else { 0.0 };
 
-    let total_params = k + hdfe.df_a;
+    let sargan_overid = z_all_for_sargan.as_ref().and_then(|(z_all, k_all, df_ov)| {
+        compute_sargan_overid(&residuals, z_all, n, *k_all, *df_ov)
+    });
+
+    let total_params = rank + hdfe.df_a;
     let df_resid = n.saturating_sub(total_params).max(1);
     let dof_scale = if config.dof_adj {
         if n > total_params {
@@ -360,7 +445,7 @@ pub fn fit_conley(input: &ConleyInput<'_>, config: &ConleyConfig) -> Result<Conl
         1.0
     };
 
-    // HC1 VCE for baseline reference
+    // HC1 VCE (always computed) and optional HC0/HC2/HC3 suite
     let meat_hc = xt_x(&scores, n, k);
     let hc1_scale = if n > total_params {
         (n as f64) / ((n - total_params) as f64)
@@ -372,14 +457,51 @@ pub fn fit_conley(input: &ConleyInput<'_>, config: &ConleyConfig) -> Result<Conl
         .map(|j| vcov_hc1[j * k + j].max(0.0).sqrt())
         .collect();
 
+    let (se_hc0, se_hc2, se_hc3) = if config.compute_hc_suite {
+        let lev_ref = if leverage.len() == n {
+            leverage.clone()
+        } else {
+            compute_leverage(&x_hat, &bread, n, k)
+        };
+        let v0 = sandwich(&bread, &meat_hc, k, 1.0);
+        let v2 = compute_hc_vcov(
+            &x_hat,
+            &residuals,
+            &bread,
+            &lev_ref,
+            n,
+            k,
+            rank,
+            hdfe.df_a,
+            HcType::Hc2,
+        )?;
+        let v3 = compute_hc_vcov(
+            &x_hat,
+            &residuals,
+            &bread,
+            &lev_ref,
+            n,
+            k,
+            rank,
+            hdfe.df_a,
+            HcType::Hc3,
+        )?;
+        let s0: Vec<f64> = (0..k).map(|j| v0[j * k + j].max(0.0).sqrt()).collect();
+        let s2: Vec<f64> = (0..k).map(|j| v2[j * k + j].max(0.0).sqrt()).collect();
+        let s3: Vec<f64> = (0..k).map(|j| v3[j * k + j].max(0.0).sqrt()).collect();
+        (Some(s0), Some(s2), Some(s3))
+    } else {
+        (None, None, None)
+    };
+
     // Filter coordinates, time, and network node IDs to kept observations
     let time_kept: Option<Vec<i64>> = input
         .time
         .map(|t| hdfe.kept_indices.iter().map(|&idx| t[idx]).collect());
 
-    let meats = if let Some((graph, node_ids)) = input.network {
+    let (meats, pair_counts, moran) = if let Some((graph, node_ids)) = input.network {
         let kept_nodes: Vec<usize> = hdfe.kept_indices.iter().map(|&idx| node_ids[idx]).collect();
-        accumulate_network_meats(
+        let (m_list, p_cnts) = accumulate_network_meats(
             graph,
             &kept_nodes,
             &scores,
@@ -388,7 +510,8 @@ pub fn fit_conley(input: &ConleyInput<'_>, config: &ConleyConfig) -> Result<Conl
             config.kernel,
             time_kept.as_deref(),
             config.time_kernel,
-        )?
+        )?;
+        (m_list, p_cnts, None)
     } else {
         let ca: Vec<f64> = hdfe
             .kept_indices
@@ -401,7 +524,7 @@ pub fn fit_conley(input: &ConleyInput<'_>, config: &ConleyConfig) -> Result<Conl
             .map(|&idx| input.coord_b[idx])
             .collect();
         let tree = BallTree::build(config.distance, &ca, &cb)?;
-        tree.accumulate_multi_cutoff_meats(
+        let (m_list, p_cnts) = tree.accumulate_multi_cutoff_meats_with_counts(
             &scores,
             k,
             &config.cutoffs,
@@ -409,21 +532,39 @@ pub fn fit_conley(input: &ConleyInput<'_>, config: &ConleyConfig) -> Result<Conl
             time_kept.as_deref(),
             config.time_kernel,
             config.threads,
-        )?
+        )?;
+        let moran_res = if config.compute_moran {
+            Some(tree.morans_i(&residuals, config.cutoffs[0], config.kernel)?)
+        } else {
+            None
+        };
+        (m_list, p_cnts, moran_res)
     };
+
+    let mut is_dropped = vec![false; k];
+    for &dc in &dropped_collinear {
+        is_dropped[dc] = true;
+    }
 
     let mut cutoff_results = Vec::with_capacity(config.cutoffs.len());
     for (m, &cutoff) in config.cutoffs.iter().enumerate() {
         let vcov_raw = sandwich(&bread, &meats[m], k, dof_scale);
-        let (vcov, was_psd_fixed) = if config.vcov_fix {
-            clip_psd(&vcov_raw, k)?
+        let (vcov, was_psd_fixed, min_ev) = if config.vcov_fix {
+            let (v, fixed, mev) = clip_psd_with_min(&vcov_raw, k)?;
+            (v, fixed, Some(mev))
         } else {
-            (vcov_raw.clone(), false)
+            (vcov_raw.clone(), false, None)
         };
         let mut se = Vec::with_capacity(k);
         let mut t_stat = Vec::with_capacity(k);
         let mut p_value = Vec::with_capacity(k);
         for j in 0..k {
+            if is_dropped[j] {
+                se.push(f64::NAN);
+                t_stat.push(f64::NAN);
+                p_value.push(f64::NAN);
+                continue;
+            }
             let vjj = vcov[j * k + j];
             let sej = if vjj >= 0.0 { vjj.sqrt() } else { f64::NAN };
             let tj = if sej > 0.0 && sej.is_finite() {
@@ -444,6 +585,8 @@ pub fn fit_conley(input: &ConleyInput<'_>, config: &ConleyConfig) -> Result<Conl
             t_stat.push(tj);
             p_value.push(pj);
         }
+        let n_pairs = pair_counts[m];
+        let avg_neighbors = (2.0 * (n_pairs as f64)) / (n as f64);
         cutoff_results.push(CutoffResult {
             cutoff,
             vcov_raw,
@@ -452,6 +595,9 @@ pub fn fit_conley(input: &ConleyInput<'_>, config: &ConleyConfig) -> Result<Conl
             t_stat,
             p_value,
             was_psd_fixed,
+            min_eigenvalue: min_ev,
+            n_pairs,
+            avg_neighbors,
         });
     }
 
@@ -459,19 +605,46 @@ pub fn fit_conley(input: &ConleyInput<'_>, config: &ConleyConfig) -> Result<Conl
         n_obs: n,
         n_dropped_singletons: hdfe.n_dropped_singletons,
         k,
+        rank,
+        dropped_collinear,
         df_a: hdfe.df_a,
         df_resid,
         beta,
+        bread,
+        leverage,
         residuals,
         r2_within,
         first_stage_f,
+        sargan_overid,
         vcov_hc1,
         se_hc1,
+        se_hc0,
+        se_hc2,
+        se_hc3,
+        moran,
         cutoff_results,
         kept_indices: hdfe.kept_indices,
         x_tilde: hdfe.x_tilde,
         x_hat,
     })
+}
+
+fn compute_leverage(x: &[f64], bread: &[f64], n: usize, k: usize) -> Vec<f64> {
+    let mut lev = vec![0.0_f64; n];
+    for i in 0..n {
+        let row = &x[i * k..(i + 1) * k];
+        let mut hii = 0.0_f64;
+        for a in 0..k {
+            let xa = row[a];
+            let mut acc = 0.0_f64;
+            for b in 0..k {
+                acc += bread[a * k + b] * row[b];
+            }
+            hii += xa * acc;
+        }
+        lev[i] = hii.clamp(0.0, 1.0);
+    }
+    lev
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -551,11 +724,10 @@ fn accumulate_network_meats(
     kernel: SpatialKernel,
     time: Option<&[i64]>,
     time_kernel: Option<TemporalKernel>,
-) -> Result<Vec<Vec<f64>>> {
+) -> Result<(Vec<Vec<f64>>, Vec<u64>)> {
     let n = node_ids.len();
     let max_cutoff = cutoffs.iter().copied().fold(0.0_f64, f64::max);
 
-    // Group observations by unique node_id so Dijkstra runs at most once per active node
     let mut node_obs: HashMap<usize, Vec<usize>> = HashMap::new();
     for (obs_idx, &nid) in node_ids.iter().enumerate() {
         if nid >= graph.num_nodes() {
@@ -573,6 +745,7 @@ fn accumulate_network_meats(
     let m_cutoffs = cutoffs.len();
     let kk = k * k;
     let mut meats = vec![vec![0.0_f64; kk]; m_cutoffs];
+    let mut pair_counts = vec![0u64; m_cutoffs];
 
     for &src_node in &unique_nodes {
         let reached = graph.shortest_paths_within_cutoff(src_node, max_cutoff)?;
@@ -587,7 +760,6 @@ fn accumulate_network_meats(
             if src_node == dst_node {
                 for (pos_a, &i) in obs_src.iter().enumerate() {
                     let si = &scores[i * k..(i + 1) * k];
-                    // Self-term
                     for dst in &mut meats {
                         for a in 0..k {
                             for b in a..k {
@@ -595,7 +767,6 @@ fn accumulate_network_meats(
                             }
                         }
                     }
-                    // Co-located distinct observations at same node (distance = 0)
                     for &j in &obs_src[(pos_a + 1)..] {
                         let wt = match (time, time_kernel) {
                             (Some(t), Some(tk)) => tk.weight(t[i].abs_diff(t[j])),
@@ -605,7 +776,8 @@ fn accumulate_network_meats(
                             continue;
                         }
                         let sj = &scores[j * k..(j + 1) * k];
-                        for dst in &mut meats {
+                        for (m, dst) in meats.iter_mut().enumerate() {
+                            pair_counts[m] += 1;
                             for a in 0..k {
                                 for b in a..k {
                                     dst[a * k + b] += wt * (si[a] * sj[b] + sj[a] * si[b]);
@@ -631,6 +803,7 @@ fn accumulate_network_meats(
                             if w <= 0.0 {
                                 continue;
                             }
+                            pair_counts[m] += 1;
                             let dst = &mut meats[m];
                             for a in 0..k {
                                 for b in a..k {
@@ -652,5 +825,5 @@ fn accumulate_network_meats(
             }
         }
     }
-    Ok(meats)
+    Ok((meats, pair_counts))
 }

@@ -1,91 +1,834 @@
 {
   "repo": "conley-rs",
   "crate": "conley",
-  "domain": "econometrics",
-  "measured_at_utc": "2026-12-31T01:09:01.733537+00:00",
-  "primary_host": "m5",
-  "dataset": {
-    "name": "conley_scale_20k",
-    "n_obs": 20000,
-    "n_features": 6,
-    "cutoff_km": 100.0,
-    "kernel": "bartlett"
+  "version": "0.2.0-sota-v2",
+  "domain": "econometrics-spatial-hac",
+  "measured_at_utc": "2026-12-31T04:35:00.810429+00:00",
+  "host": {
+    "cpu": "Apple M4",
+    "logical_cores": 10,
+    "ram_gib": 16.0,
+    "os": "Darwin 25.6.0 (arm64)"
+  },
+  "versions": {
+    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+    "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+    "python": "Python 3.12.13 (NumPy 2.6.0)",
+    "r": "Rscript (R) version 4.6.2 (2026-10-29)",
+    "stata": "StataNow/SE 19.5 (Apple Silicon, acreg v1.1.0)"
   },
   "threads": {
-    "silicon": 1,
-    "c_o3": 1,
-    "rust_default": 10,
+    "rust_mt": 10,
     "rust_1t": 1,
-    "python_scipy": 1,
-    "r_fixest": 1
+    "silicon_1t": 1,
+    "c_o3_1t": 1,
+    "python_scipy_1t": 1,
+    "r_fixest_1t": 1,
+    "r_fixest_mt": 5,
+    "stata_se_1t": 1
   },
-  "engines": {
-    "rust_m5": {
-      "median_ms": 44.9002,
-      "scale_ms_median": 44.9002,
-      "median_ms_1t": 162.5159,
-      "peak_rss_mib": 9.312
+  "data_checksums": {
+    "california_housing_1990.csv": {
+      "size_bytes": 1827967,
+      "sha256": "e2078592ea6782b0cf2bf10814fe043477a43780cae0e585ec080bd934fe1d69"
     },
-    "silicon_m5": {
-      "median_ms": 135.184,
-      "scale_ms_median": 135.184,
-      "peak_rss_mib": 6.859
-    },
-    "c_m5": {
-      "median_ms": 137.3673,
-      "scale_ms_median": 137.3673,
-      "peak_rss_mib": 6.062
-    },
-    "python_m5": {
-      "median_ms": 653.3907,
-      "scale_ms_median": 653.3907,
-      "peak_rss_mib": 397.359
-    },
-    "r_m5": {
-      "median_ms": 482.4077,
-      "scale_ms_median": 482.4077,
-      "peak_rss_mib": 110.078
+    "homicide_1960_1990.csv": {
+      "size_bytes": 1227143,
+      "sha256": "70d41f15d44b654f8c7f50f184b86c06ab3aca1a5b5c8340080a918acc369461"
     }
   },
   "workloads": {
-    "scale": {
-      "raw_arm64": {
-        "median_ms": 135.184,
-        "peak_rss_mib": 6.859
+    "california_housing_20640": {
+      "dataset": "data/california_housing_1990.csv (Pace & Barry 1997, 1990 US Census)",
+      "n_obs": 20640,
+      "k": 7,
+      "cutoff_km": 25.0,
+      "kernel": "bartlett",
+      "n_undirected_pairs": 13698380,
+      "engines": {
+        "rust_mt": {
+          "compute_median_ms": 31.2384,
+          "compute_min_ms": 30.2375,
+          "compute_max_ms": 32.7659,
+          "wall_median_ms": 33.5696,
+          "peak_rss_mib": 12.25
+        },
+        "rust_1t": {
+          "compute_median_ms": 124.9362,
+          "compute_min_ms": 122.8445,
+          "compute_max_ms": 125.1299,
+          "wall_median_ms": 127.0443,
+          "peak_rss_mib": 12.0
+        },
+        "c_o3_1t": {
+          "compute_median_ms": 111.995,
+          "compute_min_ms": 111.897,
+          "compute_max_ms": 112.052,
+          "wall_median_ms": 115.2806,
+          "peak_rss_mib": 6.734
+        },
+        "silicon_1t": {
+          "compute_median_ms": 280.0272,
+          "wall_median_ms": 281.6474,
+          "peak_rss_mib": 8.078
+        },
+        "python_scipy_1t": {
+          "compute_median_ms": 861.4362,
+          "wall_median_ms": 1164.7728,
+          "peak_rss_mib": 3141.266
+        },
+        "r_fixest_uniform_1t": {
+          "compute_median_ms": 74.0,
+          "wall_median_ms": 385.2339,
+          "peak_rss_mib": 108.875
+        },
+        "r_fixest_uniform_5t": {
+          "compute_median_ms": 39.0,
+          "wall_median_ms": 312.6279,
+          "peak_rss_mib": 108.797
+        },
+        "rust_mt_uniform": {
+          "compute_median_ms": 18.7941,
+          "compute_min_ms": 18.3645,
+          "compute_max_ms": 20.8122,
+          "wall_median_ms": 21.2429,
+          "peak_rss_mib": 12.25
+        },
+        "rust_1t_uniform": {
+          "compute_median_ms": 81.7728,
+          "compute_min_ms": 81.4973,
+          "compute_max_ms": 81.955,
+          "wall_median_ms": 84.6491,
+          "peak_rss_mib": 12.0
+        }
       },
-      "rust": {
-        "median_ms": 44.9002,
-        "peak_rss_mib": 9.312
+      "speedups_compute": {
+        "rust_mt_vs_c_o3_1t": 3.59,
+        "rust_1t_vs_c_o3_1t": 0.9,
+        "rust_mt_vs_silicon_1t": 8.96,
+        "rust_mt_vs_python_1t": 27.58,
+        "rust_mt_unif_vs_r_1t": 3.94,
+        "rust_mt_unif_vs_r_5t": 2.08,
+        "rust_mt_vs_stata_acreg": 748.9,
+        "rust_1t_vs_stata_acreg": 187.3
       },
-      "c_o3": {
-        "median_ms": 137.3673,
-        "peak_rss_mib": 6.062
+      "parity": {
+        "rust_vs_c_max_abs": 4.601874437071274e-14,
+        "rust_vs_silicon_max_abs": 3.6270153547235395e-12,
+        "rust_vs_python_max_abs": 1.424999007682004e-12,
+        "rust_unif_vs_r_fixest_max_abs": 5.2013948703688584e-14
+      }
+    },
+    "homicide_1990_1412": {
+      "dataset": "data/homicide_1960_1990.csv (year==1990, Messner et al. 2000 / Stata 19)",
+      "n_obs": 1412,
+      "k": 6,
+      "cutoff_km": 150.0,
+      "kernel": "bartlett",
+      "n_undirected_pairs": 31758,
+      "engines": {
+        "rust_mt": {
+          "compute_median_ms": 0.361,
+          "compute_min_ms": 0.3508,
+          "compute_max_ms": 0.3743,
+          "wall_median_ms": 2.4055,
+          "peak_rss_mib": 2.656
+        },
+        "rust_1t": {
+          "compute_median_ms": 0.5874,
+          "compute_min_ms": 0.5642,
+          "compute_max_ms": 0.6345,
+          "wall_median_ms": 2.7428,
+          "peak_rss_mib": 2.453
+        },
+        "c_o3_1t": {
+          "compute_median_ms": 0.624,
+          "compute_min_ms": 0.618,
+          "compute_max_ms": 0.647,
+          "wall_median_ms": 2.5589,
+          "peak_rss_mib": 1.75
+        },
+        "silicon_1t": {
+          "compute_median_ms": 1.0484,
+          "wall_median_ms": 2.7768,
+          "peak_rss_mib": 1.703
+        },
+        "python_scipy_1t": {
+          "compute_median_ms": 2.0169,
+          "wall_median_ms": 154.8342,
+          "peak_rss_mib": 64.5
+        },
+        "r_fixest_uniform_1t": {
+          "compute_median_ms": 6.0,
+          "wall_median_ms": 238.1541,
+          "peak_rss_mib": 103.453
+        }
       },
-      "python": {
-        "median_ms": 653.3907,
-        "peak_rss_mib": 397.359
+      "speedups_compute": {
+        "rust_mt_vs_stata_acreg": 398.9,
+        "rust_mt_vs_stata_mata_exact": 229.9,
+        "rust_mt_vs_python_1t": 5.6,
+        "rust_1t_vs_c_o3_1t": 1.06
+      }
+    },
+    "homicide_panel_5648": {
+      "dataset": "data/homicide_1960_1990.csv (1960-1990 4-decade panel, L=1)",
+      "n_obs": 5648,
+      "k": 6,
+      "cutoff_km": 150.0,
+      "time_lags": 1,
+      "kernel": "bartlett",
+      "n_undirected_pairs": 321816,
+      "engines": {
+        "rust_mt": {
+          "compute_median_ms": 2.074,
+          "compute_min_ms": 1.7944,
+          "compute_max_ms": 2.1936,
+          "wall_median_ms": 4.031,
+          "peak_rss_mib": 4.641
+        },
+        "rust_1t": {
+          "compute_median_ms": 5.4326,
+          "compute_min_ms": 5.4214,
+          "compute_max_ms": 5.4794,
+          "wall_median_ms": 7.763,
+          "peak_rss_mib": 4.453
+        },
+        "c_o3_1t": {
+          "compute_median_ms": 6.366,
+          "compute_min_ms": 6.356,
+          "compute_max_ms": 6.376,
+          "wall_median_ms": 8.2698,
+          "peak_rss_mib": 2.812
+        },
+        "silicon_1t": {
+          "compute_median_ms": 9.0108,
+          "wall_median_ms": 10.7837,
+          "peak_rss_mib": 2.938
+        },
+        "python_scipy_1t": {
+          "compute_median_ms": 25.5222,
+          "wall_median_ms": 182.8527,
+          "peak_rss_mib": 138.859
+        }
       },
-      "r": {
-        "median_ms": 482.4077,
-        "peak_rss_mib": 110.078
+      "speedups_compute": {
+        "rust_mt_vs_stata_acreg": 713.6,
+        "rust_1t_vs_stata_acreg": 272.4,
+        "rust_mt_vs_python_1t": 12.3,
+        "rust_1t_vs_c_o3_1t": 1.17
+      }
+    },
+    "california_panel_103k": {
+      "dataset": "103,200-row 5-period stress panel on real CA block group coordinates (L=1)",
+      "n_obs": 103200,
+      "k": 7,
+      "cutoff_km": 10.0,
+      "time_lags": 1,
+      "kernel": "bartlett",
+      "n_undirected_pairs": 41968625,
+      "engines": {
+        "rust_mt": {
+          "compute_median_ms": 126.916,
+          "compute_min_ms": 126.4444,
+          "compute_max_ms": 131.041,
+          "wall_median_ms": 135.6183,
+          "peak_rss_mib": 54.891
+        },
+        "rust_1t": {
+          "compute_median_ms": 497.0141,
+          "compute_min_ms": 492.4493,
+          "compute_max_ms": 513.7186,
+          "wall_median_ms": 518.7268,
+          "peak_rss_mib": 54.625
+        },
+        "c_o3_1t": {
+          "compute_median_ms": 624.833,
+          "compute_min_ms": 623.721,
+          "compute_max_ms": 625.19,
+          "wall_median_ms": 629.8553,
+          "peak_rss_mib": 29.125
+        },
+        "python_scipy_1t": {
+          "compute_median_ms": 5716.913,
+          "wall_median_ms": 5422.1887,
+          "peak_rss_mib": 10199.688
+        }
+      },
+      "speedups_compute": {
+        "rust_mt_vs_c_o3_1t": 4.92,
+        "rust_1t_vs_c_o3_1t": 1.26,
+        "rust_mt_vs_python_1t": 45.04
+      },
+      "parity": {
+        "rust_vs_c_max_abs": 1.6399381852494344e-13,
+        "rust_vs_c_max_rel": 1.6399381852494344e-13
       }
     }
   },
-  "speedups": {
-    "rust_vs_python": 14.55,
-    "rust_vs_r": 10.74,
-    "silicon_vs_python": 4.83,
-    "silicon_vs_r": 3.57,
-    "silicon_vs_c": 1.02
+  "stata_now_19_5": {
+    "homicide_1990_acreg": {
+      "compute_median_ms": 144.0,
+      "compute_min_ms": 143.0,
+      "compute_max_ms": 146.0,
+      "beta_1": 14.091659804538722,
+      "se_1": 1.780468412117871,
+      "beta_abs_diff_vs_rust": 3.283435745515817e-10,
+      "se_rel_diff_vs_rust": 0.0021337761976036778,
+      "note": "acreg uses asymmetric flat-earth 111*cos(lat_i) approximation without DoF scaling"
+    },
+    "homicide_1990_mata_exact": {
+      "compute_median_ms": 83.0,
+      "compute_min_ms": 82.0,
+      "compute_max_ms": 83.0,
+      "max_abs_diff_vs_rust": 1.871569565992104e-10
+    },
+    "homicide_panel_5648_acreg": {
+      "compute_median_ms": 1480.0,
+      "compute_min_ms": 1478.0,
+      "compute_max_ms": 1487.0,
+      "beta_1": -0.225191206649242,
+      "se_1": 0.561517174183544,
+      "batch_wall_ms_all_homicide": 14743.5697
+    },
+    "california_housing_20640_acreg": {
+      "compute_median_ms": 23395.0,
+      "compute_min_ms": 22965.0,
+      "compute_max_ms": 23456.0,
+      "wall_ms_per_run_est": 23570.8232,
+      "beta_1": 0.536910328138851,
+      "se_1": 0.01984170412304,
+      "beta_abs_diff_vs_rust": 2.398081733190338e-14,
+      "se_rel_diff_vs_rust": 0.00014107528714419422
+    }
   },
   "parity": {
-    "max_abs_diff": 4.739993120228547e-13,
-    "max_rel_diff": 4.739993120228547e-13
+    "max_abs_diff": 3.6270153547235395e-12,
+    "max_rel_diff": 3.6270153547235395e-12,
+    "rust_vs_stata_mata_max_abs": 1.871569565992104e-10
   },
   "silicon": {
     "binary_bytes": 16635,
     "binary_kib": 16.25,
     "instructions": 1484,
     "neon_instructions": 29
+  },
+  "empirical_findings": {
+    "homicide_1960_1990_twfe": {
+      "n_obs": 5648,
+      "n_dropped_missing": 0,
+      "n_dropped_singletons": 0,
+      "k": 5,
+      "rank": 5,
+      "dropped_collinear": [],
+      "df_a": 1415,
+      "df_resid": 4228,
+      "r2_within": 0.002912872462323,
+      "first_stage_f": null,
+      "moran": {
+        "cutoff": 50.0,
+        "moran_i": -0.131997246704634,
+        "expected_i": -0.000177085177971,
+        "z_stat": -24.743124014831977,
+        "p_value": 0.0,
+        "n_pairs": 62872
+      },
+      "names": [
+        "ln_income",
+        "poverty",
+        "unemployment",
+        "divorce",
+        "gini"
+      ],
+      "beta": [
+        2.336782106126202,
+        0.018640539314488,
+        0.115810589840203,
+        0.172170156881446,
+        10.163443999267388
+      ],
+      "se_hc1": [
+        1.627121244023784,
+        0.034645935069728,
+        0.07006985962432,
+        0.1782826537806,
+        7.28540828446003
+      ],
+      "se_hc0": [
+        1.407797081868851,
+        0.02997591388406,
+        0.060624949903632,
+        0.154251442946863,
+        6.303387999361691
+      ],
+      "se_hc2": [
+        1.409808141070345,
+        0.030014889639977,
+        0.06072946071902,
+        0.154536932147171,
+        6.312573486090391
+      ],
+      "se_hc3": [
+        1.411829936785987,
+        0.030054177935396,
+        0.060834336829432,
+        0.154825420786146,
+        6.321805804169378
+      ],
+      "cluster": {
+        "n_clusters": 17,
+        "se_crv1": [
+          2.298716108709473,
+          0.043250492329555,
+          0.084247563322626,
+          0.124308874362015,
+          6.299889088396534
+        ],
+        "se_crv2": [
+          2.023265241383959,
+          0.037874664417019,
+          0.073641808710621,
+          0.110810619915793,
+          5.509508883125283
+        ],
+        "se_crv3": [
+          2.060187948047899,
+          0.038367596678575,
+          0.074443972114149,
+          0.114256681025232,
+          5.577583304799704
+        ]
+      },
+      "driscoll_kraay": {
+        "n_periods": 4,
+        "se": [
+          1.276167093090991,
+          0.017241886681622,
+          0.096956500009526,
+          0.189720620118554,
+          8.051826789881796
+        ]
+      },
+      "wild_bootstrap": {
+        "reps": 499,
+        "n_groups": 17,
+        "se": [
+          2.006422619065171,
+          0.037681736397053,
+          0.071617365163355,
+          0.103577220488889,
+          5.319756582132116
+        ],
+        "p_value": [
+          0.274,
+          0.656,
+          0.138,
+          0.12,
+          0.1
+        ],
+        "ci_low": [
+          -1.498941008656437,
+          -0.052940663078846,
+          -0.022170728973365,
+          -0.021533536978709,
+          -0.448086781795771
+        ],
+        "ci_high": [
+          6.229548443684624,
+          0.089730357584796,
+          0.260156932193163,
+          0.369473991982213,
+          20.607396770323565
+        ]
+      },
+      "cutoffs": [
+        {
+          "cutoff": 50.0,
+          "n_pairs": 38236,
+          "avg_neighbors": 13.539660056657224,
+          "was_psd_fixed": false,
+          "se": [
+            1.756488473779025,
+            0.035877643258257,
+            0.070851835331665,
+            0.177192061600936,
+            7.393403492955203
+          ],
+          "t_stat": [
+            1.330371443371157,
+            0.519558633779494,
+            1.634546081948082,
+            0.971658410235103,
+            1.374663780889494
+          ],
+          "p_value": [
+            0.183467669488097,
+            0.603398433604274,
+            0.102218684672099,
+            0.331276096862888,
+            0.169308554321665
+          ]
+        },
+        {
+          "cutoff": 150.0,
+          "n_pairs": 321816,
+          "avg_neighbors": 113.95750708215297,
+          "was_psd_fixed": false,
+          "se": [
+            1.89763839963974,
+            0.036336008596054,
+            0.076014847283122,
+            0.195261337012937,
+            7.731151347367916
+          ],
+          "t_stat": [
+            1.231415904405092,
+            0.513004593369471,
+            1.523525916047148,
+            0.881742179559279,
+            1.314609369628697
+          ],
+          "p_value": [
+            0.218235840508207,
+            0.607974909509596,
+            0.127701970437394,
+            0.377966369133435,
+            0.188712524136116
+          ]
+        },
+        {
+          "cutoff": 300.0,
+          "n_pairs": 1124626,
+          "avg_neighbors": 398.2386685552408,
+          "was_psd_fixed": false,
+          "se": [
+            2.030289134296901,
+            0.039799911073438,
+            0.079540028607153,
+            0.199861002994678,
+            8.019807133536409
+          ],
+          "t_stat": [
+            1.150960258148375,
+            0.468356305623213,
+            1.456003874630102,
+            0.861449478896244,
+            1.267292820143634
+          ],
+          "p_value": [
+            0.249813671974287,
+            0.639553953000046,
+            0.145465797672289,
+            0.389039386638564,
+            0.205120402607638
+          ]
+        }
+      ],
+      "scpc": {
+        "rho_bar": 0.03,
+        "c_calibrated": 0.007190990848977,
+        "q_components": 12,
+        "se": [
+          1.918650673843257,
+          0.040679060847588,
+          0.071579701280063,
+          0.199645175417498,
+          7.504094486005587
+        ],
+        "df_eff": [
+          66.75322937324732,
+          100.84701378853461,
+          84.2197799762868,
+          138.88152093026122,
+          134.40657697891268
+        ],
+        "cv": [
+          1.996143998416796,
+          1.983767485817308,
+          1.988533849368554,
+          1.97719253580519,
+          1.97777124611053
+        ],
+        "ci_low": [
+          -1.493120921524358,
+          -0.062057258948541,
+          -0.026528069082891,
+          -0.22256679376355,
+          -4.677938303251038
+        ],
+        "ci_high": [
+          6.166685133776763,
+          0.099338337577518,
+          0.258149248763297,
+          0.566907107526442,
+          25.004826301785812
+        ]
+      }
+    },
+    "california_housing_1990_ols": {
+      "n_obs": 20640,
+      "n_dropped_missing": 0,
+      "n_dropped_singletons": 0,
+      "k": 7,
+      "rank": 7,
+      "dropped_collinear": [],
+      "df_a": 0,
+      "df_resid": 20633,
+      "r2_within": 0.5396977358618,
+      "first_stage_f": null,
+      "moran": {
+        "cutoff": 10.0,
+        "moran_i": 0.381057851661835,
+        "expected_i": -4.8451959882e-05,
+        "z_stat": 581.8645405970096,
+        "p_value": 0.0,
+        "n_pairs": 3222005
+      },
+      "names": [
+        "(Intercept)",
+        "MedInc",
+        "HouseAge",
+        "AveRooms",
+        "AveBedrms",
+        "PopK",
+        "AveOccup"
+      ],
+      "beta": [
+        -0.439093432299111,
+        0.536910328138852,
+        0.016503359126312,
+        -0.211740387456461,
+        0.993729803542059,
+        0.022109378802352,
+        -0.004877150098637
+      ],
+      "se_hc1": [
+        0.096321891224126,
+        0.01059747766495,
+        0.000626190776327,
+        0.018951139672792,
+        0.103079337246219,
+        0.005134804133545,
+        0.001137596979523
+      ],
+      "se_hc0": [
+        0.096305556184978,
+        0.010595680459659,
+        0.000626084581871,
+        0.018947925786472,
+        0.103061856225155,
+        0.005133933332261,
+        0.0011374040567
+      ],
+      "se_hc2": [
+        0.108700195614811,
+        0.011406993328138,
+        0.000649083615348,
+        0.020635353443959,
+        0.116606768237594,
+        0.005305900942529,
+        0.001615944462834
+      ],
+      "se_hc3": [
+        0.123407515097873,
+        0.012383394978588,
+        0.000676753036751,
+        0.02260704624995,
+        0.132844245461075,
+        0.005529740891284,
+        0.002585933617094
+      ],
+      "wild_bootstrap": {
+        "reps": 499,
+        "n_groups": 22,
+        "se": [
+          0.197012788754013,
+          0.022804591612573,
+          0.002813638042361,
+          0.051368975143808,
+          0.228751953686703,
+          0.017033094382825,
+          0.001131531968555
+        ],
+        "p_value": [
+          0.054,
+          0.002,
+          0.002,
+          0.002,
+          0.002,
+          0.208,
+          0.002
+        ],
+        "ci_low": [
+          -0.85005796336933,
+          0.490737592507838,
+          0.011470183807283,
+          -0.300563577621865,
+          0.547747417350995,
+          -0.011609406461313,
+          -0.00685250542693
+        ],
+        "ci_high": [
+          -0.038155224058819,
+          0.577009979457203,
+          0.021659584037586,
+          -0.113453203879468,
+          1.395563727467776,
+          0.053333533596118,
+          -0.002988550009341
+        ]
+      },
+      "cutoffs": [
+        {
+          "cutoff": 10.0,
+          "n_pairs": 3222005,
+          "avg_neighbors": 312.20978682170545,
+          "was_psd_fixed": false,
+          "se": [
+            0.131423038632979,
+            0.016421485239857,
+            0.002811469375883,
+            0.030710512072012,
+            0.151052134885027,
+            0.009445031439087,
+            0.001196702076827
+          ],
+          "t_stat": [
+            -3.341068939406827,
+            32.69560093356879,
+            5.87001205415156,
+            -6.894720184409776,
+            6.578720680104502,
+            2.340847560427973,
+            -4.075492299275712
+          ],
+          "p_value": [
+            0.000836045823882,
+            0.0,
+            4.424351e-09,
+            5.553e-12,
+            4.8589e-11,
+            0.01924949209891,
+            4.6088930433e-05
+          ]
+        },
+        {
+          "cutoff": 25.0,
+          "n_pairs": 13698380,
+          "avg_neighbors": 1327.3624031007753,
+          "was_psd_fixed": false,
+          "se": [
+            0.138803872750887,
+            0.019838905343768,
+            0.003284734705228,
+            0.040851603948279,
+            0.186298629151405,
+            0.011406443394238,
+            0.001268258355551
+          ],
+          "t_stat": [
+            -3.163409086482457,
+            27.06350571441754,
+            5.024259371706198,
+            -5.18315970468479,
+            5.334069327662387,
+            1.93832363324759,
+            -3.845549353007752
+          ],
+          "p_value": [
+            0.001561591465296,
+            0.0,
+            5.09599633e-07,
+            2.2021373e-07,
+            9.7047508e-08,
+            0.052597373117655,
+            0.000120643920536
+          ]
+        },
+        {
+          "cutoff": 50.0,
+          "n_pairs": 30993935,
+          "avg_neighbors": 3003.2882751937987,
+          "was_psd_fixed": false,
+          "se": [
+            0.151321464788608,
+            0.022377847109711,
+            0.003350671837454,
+            0.046255748395927,
+            0.204661885558922,
+            0.013238383877601,
+            0.001374092700828
+          ],
+          "t_stat": [
+            -2.901726023551998,
+            23.99293933444785,
+            4.925388079439903,
+            -4.577601591137706,
+            4.85547077233373,
+            1.670096516823319,
+            -3.54936031295265
+          ],
+          "p_value": [
+            0.003715053802715,
+            0.0,
+            8.48441926e-07,
+            4.730805756e-06,
+            1.209799639e-06,
+            0.094915437460567,
+            0.000387026590049
+          ]
+        }
+      ],
+      "scpc": {
+        "rho_bar": 0.03,
+        "c_calibrated": 0.017560162512443,
+        "q_components": 12,
+        "se": [
+          0.128838299558786,
+          0.021732044233694,
+          0.002462331273077,
+          0.049649847710989,
+          0.222523941491327,
+          0.012124197024855,
+          0.001474597176768
+        ],
+        "df_eff": [
+          66.36890707256252,
+          99.70993343740443,
+          88.77235955550765,
+          116.30004265013575,
+          117.32197151436061,
+          44.26472661788793,
+          109.86463927598507
+        ],
+        "cv": [
+          1.996357296913431,
+          1.98404219749447,
+          1.987048908742653,
+          1.980572148246857,
+          1.98039081157001,
+          2.015027201319547,
+          1.981792435349594
+        ],
+        "ci_low": [
+          -0.696300711745212,
+          0.493793035341388,
+          0.011610586457181,
+          -0.310075492997543,
+          0.553045434458292,
+          -0.002321207996888,
+          -0.007799495628744
+        ],
+        "ci_high": [
+          -0.18188615285301,
+          0.580027620936316,
+          0.021396131795442,
+          -0.113405281915379,
+          1.434414172625825,
+          0.046539965601591,
+          -0.001954804568531
+        ]
+      }
+    }
   }
 }

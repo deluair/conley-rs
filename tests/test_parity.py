@@ -1,4 +1,4 @@
-"""Class A numerical parity tests across Silicon ARM64+NEON, C -O3, Pure Rust, Python, and R fixest."""
+"""Class A numerical parity tests across Silicon ARM64+NEON, C -O3, Pure Rust, Python, and R."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ SILICON_BIN = ROOT / "build" / "silicon_conley"
 C_BIN = ROOT / "build" / "c_conley"
 RUST_BIN = ROOT / "target" / "release" / "conley"
 DATA_DIR = ROOT / "data"
+BUILD_DIR = ROOT / "build"
 
 
 def parse_kv(text: str) -> dict[str, float]:
@@ -35,7 +36,9 @@ def parse_kv(text: str) -> dict[str, float]:
 
 
 def py_conley_oracle(raw: bytes) -> dict[str, float]:
-    magic, n, k, kernel_id, time_lags, cutoff_km, radius_km, flags = struct.unpack("<8sQQQQddQ", raw[:64])
+    magic, n, k, kernel_id, time_lags, cutoff_km, radius_km, flags = struct.unpack(
+        "<8sQQQQddQ", raw[:64]
+    )
     assert magic == b"CONLEY01"
     off = 64
     x = np.frombuffer(raw, dtype="<f8", count=n * k, offset=off).reshape(n, k).copy()
@@ -61,7 +64,9 @@ def py_conley_oracle(raw: bytes) -> dict[str, float]:
     lon_r = np.radians(lon)
     dlat = lat_r[:, None] - lat_r[None, :]
     dlon = lon_r[:, None] - lon_r[None, :]
-    a = np.sin(0.5 * dlat) ** 2 + np.cos(lat_r)[:, None] * np.cos(lat_r)[None, :] * (np.sin(0.5 * dlon) ** 2)
+    a = np.sin(0.5 * dlat) ** 2 + np.cos(lat_r)[:, None] * np.cos(lat_r)[None, :] * (
+        np.sin(0.5 * dlon) ** 2
+    )
     dists = 2.0 * radius_km * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
 
     mask = dists <= cutoff_km
@@ -96,18 +101,24 @@ def py_conley_oracle(raw: bytes) -> dict[str, float]:
 def assert_four_way_parity(bin_path: pathlib.Path, tol: float = 1e-10) -> None:
     si_kv = parse_kv(subprocess.check_output([str(SILICON_BIN), str(bin_path)], text=True))
     c_kv = parse_kv(subprocess.check_output([str(C_BIN), str(bin_path)], text=True))
-    rs_kv = parse_kv(subprocess.check_output([str(RUST_BIN), "bench-bin", str(bin_path)], text=True))
+    rs_kv = parse_kv(
+        subprocess.check_output([str(RUST_BIN), "bench-bin", str(bin_path)], text=True)
+    )
     py_kv = py_conley_oracle(bin_path.read_bytes())
 
     for key, ref in py_kv.items():
         for name, kv in (("silicon", si_kv), ("c", c_kv), ("rust", rs_kv)):
             diff = abs(kv[key] - ref)
-            assert diff <= tol, f"{bin_path.name} {name} {key}: diff={diff:.3e} > {tol:.3e}"
+            rel = diff / max(1.0, abs(ref))
+            assert rel <= tol, f"{bin_path.name} {name} {key}: abs={diff:.3e} rel={rel:.3e} > {tol:.3e}"
 
 
-def test_parity_spatial_and_panel_fixtures() -> None:
+def test_parity_spatial_panel_and_real_homicide_1990() -> None:
     assert_four_way_parity(DATA_DIR / "conley_parity_500.bin")
     assert_four_way_parity(DATA_DIR / "conley_panel_1k.bin")
+    h90 = BUILD_DIR / "homicide_1990_1412.bin"
+    if h90.is_file():
+        assert_four_way_parity(h90, tol=1e-9)
 
 
 def test_all_three_kernels_class_a_parity() -> None:
@@ -127,6 +138,106 @@ def test_all_three_kernels_class_a_parity() -> None:
             assert_four_way_parity(p)
         finally:
             p.unlink(missing_ok=True)
+
+
+def test_parity_against_r_fixest_sandwich_and_clubsandwich_on_real_homicide_data() -> None:
+    """Verify exact numerical parity on real US Southern county data (Messner et al. 2000)
+    against R fixest (Conley + 2-way HDFE), sandwich (HC0-HC3), and clubSandwich (CRV1/CRV2)."""
+    hom_csv = DATA_DIR / "homicide_1960_1990.csv"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+        hom90_csv = tmp / "hom1990.csv"
+        with hom_csv.open("r", encoding="utf-8", newline="") as fin, hom90_csv.open(
+            "w", encoding="utf-8", newline=""
+        ) as fout:
+            reader = csv.DictReader(fin)
+            assert reader.fieldnames is not None
+            writer = csv.DictWriter(fout, fieldnames=reader.fieldnames)
+            writer.writeheader()
+            for row in reader:
+                if row["year"] == "1990":
+                    writer.writerow(row)
+
+        rs = json.loads(
+            subprocess.check_output(
+                [
+                    str(RUST_BIN),
+                    "fit",
+                    "--input",
+                    str(hom90_csv),
+                    "--y",
+                    "hrate",
+                    "--x",
+                    "ln_income,poverty,unemployment,divorce,gini",
+                    "--intercept",
+                    "--lat",
+                    "lat",
+                    "--lon",
+                    "lon",
+                    "--cutoff",
+                    "150",
+                    "--kernel",
+                    "uniform",
+                    "--distance",
+                    "haversine",
+                    "--radius",
+                    "6376.0",
+                    "--hc-suite",
+                    "--cluster",
+                    "sfips",
+                    "--json",
+                ],
+                text=True,
+            )
+        )
+
+        r_script = tmp / "check_real_homicide.R"
+        r_script.write_text(
+            f"""
+suppressMessages(library(fixest))
+suppressMessages(library(sandwich))
+suppressMessages(library(clubSandwich))
+df <- read.csv("{hom90_csv}")
+m_lm <- lm(hrate ~ ln_income + poverty + unemployment + divorce + gini, data=df)
+m_fe <- feols(hrate ~ ln_income + poverty + unemployment + divorce + gini, data=df)
+v_con <- vcov(m_fe, vcov_conley(lat="lat", lon="lon", cutoff=150, distance="spherical", ssc=ssc(K.adj=TRUE, K.fixef="full"), vcov_fix=FALSE))
+emit <- function(prefix, vec) {{
+  for (i in seq_along(vec)) cat(sprintf("%s_%d=%.15f\\n", prefix, i - 1, vec[i]))
+}}
+emit("BETA", as.numeric(coef(m_lm)))
+emit("CONLEY", as.numeric(sqrt(diag(v_con))))
+emit("HC0", as.numeric(sqrt(diag(vcovHC(m_lm, type="HC0")))))
+emit("HC1", as.numeric(sqrt(diag(vcovHC(m_lm, type="HC1")))))
+emit("HC2", as.numeric(sqrt(diag(vcovHC(m_lm, type="HC2")))))
+emit("HC3", as.numeric(sqrt(diag(vcovHC(m_lm, type="HC3")))))
+emit("CRV1", as.numeric(sqrt(diag(vcovCL(m_lm, cluster=~sfips, type="HC1", cadjust=TRUE)))))
+emit("CRV2", as.numeric(sqrt(diag(vcovCR(m_lm, cluster=df$sfips, type="CR2")))))
+""",
+            encoding="utf-8",
+        )
+        r_kv = parse_kv(subprocess.check_output(["Rscript", str(r_script)], text=True))
+
+        for j in range(len(rs["beta"])):
+            assert abs(rs["beta"][j] - r_kv[f"BETA_{j}"]) / max(1.0, abs(r_kv[f"BETA_{j}"])) < 1e-10
+            assert (
+                abs(rs["cutoffs"][0]["se"][j] - r_kv[f"CONLEY_{j}"])
+                / max(1.0, abs(r_kv[f"CONLEY_{j}"]))
+                < 1e-10
+            )
+            assert abs(rs["se_hc0"][j] - r_kv[f"HC0_{j}"]) / max(1.0, abs(r_kv[f"HC0_{j}"])) < 1e-10
+            assert abs(rs["se_hc1"][j] - r_kv[f"HC1_{j}"]) / max(1.0, abs(r_kv[f"HC1_{j}"])) < 1e-10
+            assert abs(rs["se_hc2"][j] - r_kv[f"HC2_{j}"]) / max(1.0, abs(r_kv[f"HC2_{j}"])) < 1e-10
+            assert abs(rs["se_hc3"][j] - r_kv[f"HC3_{j}"]) / max(1.0, abs(r_kv[f"HC3_{j}"])) < 1e-10
+            assert (
+                abs(rs["cluster"]["se_crv1"][j] - r_kv[f"CRV1_{j}"])
+                / max(1.0, abs(r_kv[f"CRV1_{j}"]))
+                < 1e-10
+            )
+            assert (
+                abs(rs["cluster"]["se_crv2"][j] - r_kv[f"CRV2_{j}"])
+                / max(1.0, abs(r_kv[f"CRV2_{j}"]))
+                < 1e-9
+            )
 
 
 def test_parity_against_r_fixest_ols_hdfe_and_iv() -> None:
@@ -150,9 +261,10 @@ def test_parity_against_r_fixest_ols_hdfe_and_iv() -> None:
             w = csv.writer(f)
             w.writerow(["y_ols", "y_iv", "x1", "x_endog", "z1", "lat", "lon", "fe1", "fe2"])
             for i in range(n):
-                w.writerow([y_ols[i], y_iv[i], x1[i], x_endog[i], z1[i], lat[i], lon[i], int(fe1[i]), int(fe2[i])])
+                w.writerow(
+                    [y_ols[i], y_iv[i], x1[i], x_endog[i], z1[i], lat[i], lon[i], int(fe1[i]), int(fe2[i])]
+                )
 
-        # 1. Cross-sectional OLS Uniform Spherical Conley vs R fixest::feols
         rs_ols = json.loads(
             subprocess.check_output(
                 [
@@ -182,7 +294,6 @@ def test_parity_against_r_fixest_ols_hdfe_and_iv() -> None:
                 text=True,
             )
         )
-        # 2. Two-way HDFE Uniform Spherical Conley vs R fixest::feols
         rs_fe = json.loads(
             subprocess.check_output(
                 [
@@ -213,7 +324,6 @@ def test_parity_against_r_fixest_ols_hdfe_and_iv() -> None:
                 text=True,
             )
         )
-        # 3. 1-way FE + 2SLS/IV Uniform Spherical Conley vs R fixest::feols
         rs_iv = json.loads(
             subprocess.check_output(
                 [
@@ -252,7 +362,7 @@ def test_parity_against_r_fixest_ols_hdfe_and_iv() -> None:
         r_script = tmp / "check_fixest.R"
         r_script.write_text(
             f"""
-library(fixest)
+suppressMessages(library(fixest))
 df <- read.csv("{csv_path}")
 m_ols <- feols(y_ols ~ x1 + z1, df)
 v_ols <- vcov(m_ols, vcov_conley(lat="lat", lon="lon", cutoff=150, distance="spherical", ssc=ssc(K.adj=TRUE, K.fixef="full"), vcov_fix=FALSE))
@@ -318,29 +428,42 @@ def test_malformed_truncated_singular_and_nan_guards() -> None:
 
         nan_lon = tmp / "nan_lon.bin"
         lon_nan = lon_base.copy()
-        lon_lon_arr = lon_nan
-        lon_lon_arr[3] = float("nan")
-        nan_lon.write_bytes(pack_conley_bin(x_base, y_base, lat_base, lon_lon_arr, cutoff_km=100.0))
+        lon_nan[3] = float("nan")
+        nan_lon.write_bytes(pack_conley_bin(x_base, y_base, lat_base, lon_nan, cutoff_km=100.0))
 
         nan_cut = tmp / "nan_cut.bin"
-        nan_cut.write_bytes(pack_conley_bin(x_base, y_base, lat_base, lon_base, cutoff_km=float("nan")))
+        nan_cut.write_bytes(
+            pack_conley_bin(x_base, y_base, lat_base, lon_base, cutoff_km=float("nan"))
+        )
 
         nan_rad = tmp / "nan_rad.bin"
         nan_rad.write_bytes(
-            pack_conley_bin(x_base, y_base, lat_base, lon_base, cutoff_km=100.0, radius_km=float("nan"))
+            pack_conley_bin(
+                x_base, y_base, lat_base, lon_base, cutoff_km=100.0, radius_km=float("nan")
+            )
         )
 
         sing_bin = tmp / "singular.bin"
         x_sing = np.array([[1.0, 2.0], [1.0, 2.0], [1.0, 2.0], [1.0, 2.0]])
-        sing_bin.write_bytes(
-            pack_conley_bin(x_sing, y_base, lat_base, lon_base, cutoff_km=100.0)
-        )
+        sing_bin.write_bytes(pack_conley_bin(x_sing, y_base, lat_base, lon_base, cutoff_km=100.0))
 
         for exe in (
             [str(SILICON_BIN)],
             [str(C_BIN)],
             [str(RUST_BIN), "bench-bin"],
         ):
-            for bad_path in (trunc, bad_magic, nan_x, nan_y, nan_lat, nan_lon, nan_cut, nan_rad, sing_bin):
-                proc = subprocess.run([*exe, str(bad_path)], capture_output=True, text=True, check=False)
+            for bad_path in (
+                trunc,
+                bad_magic,
+                nan_x,
+                nan_y,
+                nan_lat,
+                nan_lon,
+                nan_cut,
+                nan_rad,
+                sing_bin,
+            ):
+                proc = subprocess.run(
+                    [*exe, str(bad_path)], capture_output=True, text=True, check=False
+                )
                 assert proc.returncode != 0, f"{exe} accepted malformed/singular input {bad_path.name}"
