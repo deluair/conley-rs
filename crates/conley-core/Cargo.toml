@@ -1,0 +1,10 @@
+[package]
+name = "conley-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Conley (1999) spatial & spatio-temporal HAC, network HAC, multi-way HDFE, 2SLS/IV, Ball-tree multi-cutoff sweep, and Muller-Watson (2022/2024) SCPC inference in Pure Rust."
+
+[dependencies]

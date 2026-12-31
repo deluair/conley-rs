@@ -1,0 +1,91 @@
+{
+  "repo": "conley-rs",
+  "crate": "conley",
+  "domain": "econometrics",
+  "measured_at_utc": "2026-12-31T01:09:01.733537+00:00",
+  "primary_host": "m5",
+  "dataset": {
+    "name": "conley_scale_20k",
+    "n_obs": 20000,
+    "n_features": 6,
+    "cutoff_km": 100.0,
+    "kernel": "bartlett"
+  },
+  "threads": {
+    "silicon": 1,
+    "c_o3": 1,
+    "rust_default": 10,
+    "rust_1t": 1,
+    "python_scipy": 1,
+    "r_fixest": 1
+  },
+  "engines": {
+    "rust_m5": {
+      "median_ms": 44.9002,
+      "scale_ms_median": 44.9002,
+      "median_ms_1t": 162.5159,
+      "peak_rss_mib": 9.312
+    },
+    "silicon_m5": {
+      "median_ms": 135.184,
+      "scale_ms_median": 135.184,
+      "peak_rss_mib": 6.859
+    },
+    "c_m5": {
+      "median_ms": 137.3673,
+      "scale_ms_median": 137.3673,
+      "peak_rss_mib": 6.062
+    },
+    "python_m5": {
+      "median_ms": 653.3907,
+      "scale_ms_median": 653.3907,
+      "peak_rss_mib": 397.359
+    },
+    "r_m5": {
+      "median_ms": 482.4077,
+      "scale_ms_median": 482.4077,
+      "peak_rss_mib": 110.078
+    }
+  },
+  "workloads": {
+    "scale": {
+      "raw_arm64": {
+        "median_ms": 135.184,
+        "peak_rss_mib": 6.859
+      },
+      "rust": {
+        "median_ms": 44.9002,
+        "peak_rss_mib": 9.312
+      },
+      "c_o3": {
+        "median_ms": 137.3673,
+        "peak_rss_mib": 6.062
+      },
+      "python": {
+        "median_ms": 653.3907,
+        "peak_rss_mib": 397.359
+      },
+      "r": {
+        "median_ms": 482.4077,
+        "peak_rss_mib": 110.078
+      }
+    }
+  },
+  "speedups": {
+    "rust_vs_python": 14.55,
+    "rust_vs_r": 10.74,
+    "silicon_vs_python": 4.83,
+    "silicon_vs_r": 3.57,
+    "silicon_vs_c": 1.02
+  },
+  "parity": {
+    "max_abs_diff": 4.739993120228547e-13,
+    "max_rel_diff": 4.739993120228547e-13
+  },
+  "silicon": {
+    "binary_bytes": 16635,
+    "binary_kib": 16.25,
+    "instructions": 1484,
+    "neon_instructions": 29
+  }
+}

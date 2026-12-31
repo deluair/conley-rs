@@ -1,0 +1,15 @@
+[package]
+name = "conley-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "CLI for conley-core spatial, network, HDFE, 2SLS, and SCPC econometric inference."
+
+[[bin]]
+name = "conley"
+path = "src/main.rs"
+
+[dependencies]
+conley-core = { path = "../conley-core" }

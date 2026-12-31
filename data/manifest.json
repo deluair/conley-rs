@@ -1,0 +1,19 @@
+{
+  "files": [
+    {
+      "file": "data/conley_parity_500.bin",
+      "size_bytes": 28064,
+      "sha256": "37223b8386d4f3f40709c406ef8614e328e9621a0129e2d6225e1ad5fc4a22e0"
+    },
+    {
+      "file": "data/conley_panel_1k.bin",
+      "size_bytes": 64064,
+      "sha256": "c2ea30ffd2c5abeda3f224c52f9bb4c37d14565a888f93bc4b68eb2ab88924f1"
+    },
+    {
+      "file": "data/conley_scale_20k.bin",
+      "size_bytes": 1440064,
+      "sha256": "ca86733a25bd191c0139a7b5fc0ea85a1f0bde530c94919976d658f159e221c6"
+    }
+  ]
+}

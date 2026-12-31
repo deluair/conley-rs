@@ -1,0 +1,11 @@
+target/
+build/
+*.profraw
+.DS_Store
+__pycache__/
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.bin
+!data/*.bin
+Cargo.lock
